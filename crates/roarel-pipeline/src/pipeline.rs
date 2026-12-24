@@ -25,6 +25,10 @@ use roarel_domain::prosody::{
 	format_acoustic_summary_for_llm, normalize_f0_to_semitones,
 };
 use roarel_domain::turn_fsm::{TurnAction, TurnControlMode, TurnEvent, TurnState, transition};
+use roarel_providers::assets::{
+	BootstrapInventory, BootstrapOutcome, BootstrapPhase, BootstrapProgress, GROUP_ADDON_QWEN3_TTS,
+	MirrorPreference, download_selected_assets, inspect_bootstrap_inventory,
+};
 use roarel_providers::g2p_en::{find_first_clause_boundary, find_safe_sentence_boundary};
 use roarel_providers::llama_server::LlamaServerGuard;
 use roarel_providers::registry::{
@@ -34,6 +38,7 @@ use roarel_providers::traits::{AsrMode, ChatMessage, LlmRequest, TtsAudioChunk};
 use roarel_storage::CoachStore;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio_util::sync::CancellationToken;
@@ -69,6 +74,14 @@ pub struct WordDrillOutcome {
 
 #[derive(Debug, Clone)]
 pub enum PipelineEvent {
+	SetupRequired(Box<BootstrapInventory>),
+	BootstrapProgress(Box<BootstrapProgress>),
+	BootstrapPaused(Box<BootstrapProgress>),
+	BootstrapFailed {
+		error: String,
+		progress: Option<Box<BootstrapProgress>>,
+	},
+	BootstrapCompleted(Box<BootstrapInventory>),
 	EnginesLoading(String),
 	EnginesReady,
 	EnginesFailed(String),
@@ -148,7 +161,27 @@ pub struct CoachOrchestrator {
 	inner: Arc<Mutex<OrchestratorState>>,
 	slow_tx: tokio_mpsc::UnboundedSender<SlowPathJob>,
 	ui_tx: std::sync::mpsc::Sender<PipelineEvent>,
+	download_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+	engine_loading: Arc<AtomicBool>,
 	rt: tokio::runtime::Runtime,
+}
+
+struct AtomicFlagResetGuard(Arc<AtomicBool>);
+
+impl Drop for AtomicFlagResetGuard {
+	fn drop(&mut self) {
+		self.0.store(false, Ordering::Release);
+	}
+}
+
+struct DownloadCancelGuard(Arc<Mutex<Option<Arc<AtomicBool>>>>);
+
+impl Drop for DownloadCancelGuard {
+	fn drop(&mut self) {
+		if let Ok(mut guard) = self.0.lock() {
+			*guard = None;
+		}
+	}
 }
 
 impl CoachOrchestrator {
@@ -245,107 +278,22 @@ impl CoachOrchestrator {
 			mission_target_phrases: Vec::new(),
 		}));
 
+		let download_cancel = Arc::new(Mutex::new(None));
+		let engine_loading = Arc::new(AtomicBool::new(false));
+
 		if spawn_bootstrap {
-			let cfg_bg = Arc::clone(&config);
-			let prov_bg = Arc::clone(&providers_slot);
-			let ui_bg = ui_tx.clone();
-			rt.spawn(async move {
-				let info = inspect_installed_runtime(&cfg_bg);
-				let _ = ui_bg.send(PipelineEvent::EnginesLoading(format!(
-					"啟動引擎與載入模型中 ({})...",
-					info.active_summary
-				)));
-				let cfg_for_block = Arc::clone(&cfg_bg);
-				let built = tokio::task::spawn_blocking(move || {
-					ProviderBundle::build_from_config(&cfg_for_block)
-				})
-				.await;
-
-				match built {
-					Ok(Ok(bundle)) => {
-						let bundle = Arc::new(bundle);
-						let llama_url = bundle
-							.llama_guard
-							.as_ref()
-							.map(|g| g.base_url().to_string());
-						let tts_url = bundle.tts_base_url();
-						let bundle_for_tts = Arc::clone(&bundle);
-						let sample_wav = cfg_bg
-							.active_profile()
-							.tts_speaker_us_wav
-							.as_deref()
-							.map(|rel| cfg_bg.resolve_rel(rel))
-							.filter(|p| p.exists());
-						let native_audio = bundle.llm.supports_native_audio();
-						*prov_bg.write().unwrap() = Some(bundle);
-
-						if let Some(url) = llama_url {
-							let _ = ui_bg.send(PipelineEvent::EnginesLoading(format!(
-								"CPU ONNX 就緒，等待 Vulkan GPU 載入並預熱著色器 ({})...",
-								info.active_summary
-							)));
-							let ui_llm = ui_bg.clone();
-							let llm_wait_and_warm = async move {
-								LlamaServerGuard::poll_health_url(&url, 120).await?;
-								let _ = ui_llm.send(PipelineEvent::EnginesLoading(
-									"Vulkan GPU 已載入，正在預熱 Gemma 4 與 Qwen3-TTS 著色器（避免首句卡頓）..."
-										.into(),
-								));
-								let wav_ref = if native_audio {
-									sample_wav.as_deref()
-								} else {
-									None
-								};
-								let _ = LlamaServerGuard::warmup_llm_url(&url, wav_ref).await;
-								Ok::<(), roarel_providers::ProviderError>(())
-							};
-							let bundle_tts_warm = Arc::clone(&bundle_for_tts);
-							let tts_wait_and_warm = async move {
-								if let Some(t_url) = tts_url {
-									LlamaServerGuard::poll_health_url(&t_url, 45).await?;
-									bundle_tts_warm.tts.warmup().await?;
-								}
-								Ok::<(), roarel_providers::ProviderError>(())
-							};
-							let (llm_res, tts_res) = tokio::join!(llm_wait_and_warm, tts_wait_and_warm);
-							if tts_res.is_err() {
-								bundle_for_tts.shutdown_tts_server();
-							}
-							match llm_res {
-								Ok(()) => {
-									let _ = ui_bg.send(PipelineEvent::EnginesReady);
-									let msg = if tts_res.is_ok() {
-										format!(
-											"全部離線引擎預熱完成 ({})。按 [Space] 開始說話。",
-											info.active_summary
-										)
-									} else {
-										format!(
-											"離線 LLM 已預熱就緒，語音改用 Kokoro CPU 備援 ({})。",
-											info.active_summary
-										)
-									};
-									let _ = ui_bg.send(PipelineEvent::StatusMessage(msg));
-								}
-								Err(err) => {
-									let _ = ui_bg.send(PipelineEvent::EnginesFailed(err.to_string()));
-								}
-							}
-						} else {
-							let _ = ui_bg.send(PipelineEvent::EnginesReady);
-							let _ = ui_bg.send(PipelineEvent::StatusMessage(
-								"Engines ready (mock_dev). Press [Space] or click Simulate Turn.".into(),
-							));
-						}
-					}
-					Ok(Err(err)) => {
-						let _ = ui_bg.send(PipelineEvent::EnginesFailed(err.to_string()));
-					}
-					Err(join_err) => {
-						let _ = ui_bg.send(PipelineEvent::EnginesFailed(join_err.to_string()));
-					}
-				}
-			});
+			let inventory = inspect_bootstrap_inventory(&config);
+			if inventory.needs_core_setup {
+				let _ = ui_tx.send(PipelineEvent::SetupRequired(Box::new(inventory)));
+			} else {
+				Self::spawn_engine_load(
+					rt.handle(),
+					Arc::clone(&config),
+					Arc::clone(&providers_slot),
+					Arc::clone(&engine_loading),
+					ui_tx.clone(),
+				);
+			}
 		} else {
 			let _ = ui_tx.send(PipelineEvent::EnginesReady);
 		}
@@ -368,10 +316,259 @@ impl CoachOrchestrator {
 				inner,
 				slow_tx,
 				ui_tx,
+				download_cancel,
+				engine_loading,
 				rt,
 			},
 			ui_rx,
 		))
+	}
+
+	fn spawn_engine_load(
+		rt_handle: &tokio::runtime::Handle,
+		cfg_bg: Arc<ResolvedConfig>,
+		prov_bg: Arc<RwLock<Option<Arc<ProviderBundle>>>>,
+		engine_loading: Arc<AtomicBool>,
+		ui_bg: std::sync::mpsc::Sender<PipelineEvent>,
+	) {
+		if engine_loading
+			.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+			.is_err()
+		{
+			return;
+		}
+		let load_guard = AtomicFlagResetGuard(engine_loading);
+		rt_handle.spawn(async move {
+			let _load_guard = load_guard;
+			let info = inspect_installed_runtime(&cfg_bg);
+			let _ = ui_bg.send(PipelineEvent::EnginesLoading(format!(
+				"啟動引擎與載入模型中 ({})...",
+				info.active_summary
+			)));
+			let cfg_for_block = Arc::clone(&cfg_bg);
+			let prov_for_drop = Arc::clone(&prov_bg);
+			let built = tokio::task::spawn_blocking(move || {
+				let previous = prov_for_drop.write().unwrap().take();
+				drop(previous);
+				ProviderBundle::build_from_config(&cfg_for_block)
+			})
+			.await;
+
+			match built {
+				Ok(Ok(bundle)) => {
+					let bundle = Arc::new(bundle);
+					let llama_url = bundle
+						.llama_guard
+						.as_ref()
+						.map(|g| g.base_url().to_string());
+					let tts_url = bundle.tts_base_url();
+					let bundle_for_tts = Arc::clone(&bundle);
+					let sample_wav = cfg_bg
+						.active_profile()
+						.tts_speaker_us_wav
+						.as_deref()
+						.map(|rel| cfg_bg.resolve_rel(rel))
+						.filter(|p| p.exists());
+					let native_audio = bundle.llm.supports_native_audio();
+					*prov_bg.write().unwrap() = Some(bundle);
+
+					if let Some(url) = llama_url {
+						let _ = ui_bg.send(PipelineEvent::EnginesLoading(format!(
+							"CPU ONNX 就緒，等待 Vulkan GPU 載入並預熱著色器 ({})...",
+							info.active_summary
+						)));
+						let ui_llm = ui_bg.clone();
+						let llm_wait_and_warm = async move {
+							LlamaServerGuard::poll_health_url(&url, 120).await?;
+							let _ = ui_llm.send(PipelineEvent::EnginesLoading(
+								"Vulkan GPU 已載入，正在預熱 Gemma 4 與 Qwen3-TTS 著色器（避免首句卡頓）..."
+									.into(),
+							));
+							let wav_ref = if native_audio {
+								sample_wav.as_deref()
+							} else {
+								None
+							};
+							let _ = LlamaServerGuard::warmup_llm_url(&url, wav_ref).await;
+							Ok::<(), roarel_providers::ProviderError>(())
+						};
+						let bundle_tts_warm = Arc::clone(&bundle_for_tts);
+						let tts_wait_and_warm = async move {
+							if let Some(t_url) = tts_url {
+								LlamaServerGuard::poll_health_url(&t_url, 45).await?;
+								bundle_tts_warm.tts.warmup().await?;
+							}
+							Ok::<(), roarel_providers::ProviderError>(())
+						};
+						let (llm_res, tts_res) =
+							tokio::join!(llm_wait_and_warm, tts_wait_and_warm);
+						if tts_res.is_err() {
+							bundle_for_tts.shutdown_tts_server();
+						}
+						match llm_res {
+							Ok(()) => {
+								let _ = ui_bg.send(PipelineEvent::EnginesReady);
+								let msg = if tts_res.is_ok() {
+									format!(
+										"全部離線引擎預熱完成 ({})。按 [Space] 開始說話。",
+										info.active_summary
+									)
+								} else {
+									format!(
+										"離線 LLM 已預熱就緒，語音改用 Kokoro CPU 備援 ({})。",
+										info.active_summary
+									)
+								};
+								let _ = ui_bg.send(PipelineEvent::StatusMessage(msg));
+							}
+							Err(err) => {
+								let _ = ui_bg.send(PipelineEvent::EnginesFailed(err.to_string()));
+							}
+						}
+					} else {
+						let _ = ui_bg.send(PipelineEvent::EnginesReady);
+						let _ = ui_bg.send(PipelineEvent::StatusMessage(
+							"Engines ready (mock_dev). Press [Space] or click Simulate Turn."
+								.into(),
+						));
+					}
+				}
+				Ok(Err(err)) => {
+					let _ = ui_bg.send(PipelineEvent::EnginesFailed(err.to_string()));
+				}
+				Err(join_err) => {
+					let _ = ui_bg.send(PipelineEvent::EnginesFailed(join_err.to_string()));
+				}
+			}
+		});
+	}
+
+	pub fn bootstrap_inventory(&self) -> BootstrapInventory {
+		inspect_bootstrap_inventory(&self.config)
+	}
+
+	pub fn start_asset_download(
+		&self,
+		mirror: MirrorPreference,
+		include_optional_ids: Vec<String>,
+	) {
+		let cancel = {
+			let mut guard = self.download_cancel.lock().unwrap();
+			if guard.is_some() {
+				return;
+			}
+			let token = Arc::new(AtomicBool::new(false));
+			*guard = Some(Arc::clone(&token));
+			token
+		};
+
+		let cfg = Arc::clone(&self.config);
+		let ui_tx = self.ui_tx.clone();
+		let cancel_slot = Arc::clone(&self.download_cancel);
+		let providers = Arc::clone(&self.providers);
+		let engine_loading = Arc::clone(&self.engine_loading);
+		let inner = Arc::clone(&self.inner);
+		let rt_handle = self.rt.handle().clone();
+
+		std::thread::spawn(move || {
+			let _clear_guard = DownloadCancelGuard(cancel_slot);
+			let mut last_progress: Option<BootstrapProgress> = None;
+
+			let result = download_selected_assets(
+				&cfg,
+				mirror,
+				&include_optional_ids,
+				cancel,
+				|prog| {
+					last_progress = Some(prog.clone());
+					let _ = ui_tx.send(PipelineEvent::BootstrapProgress(Box::new(prog)));
+				},
+			);
+
+			match result {
+				Ok(BootstrapOutcome::Completed { .. }) => {
+					let inventory = inspect_bootstrap_inventory(&cfg);
+					let _ = ui_tx.send(PipelineEvent::BootstrapCompleted(Box::new(
+						inventory.clone(),
+					)));
+					if !inventory.needs_core_setup {
+						let already_ready = providers.read().unwrap().is_some();
+						let installed_qwen = include_optional_ids
+							.iter()
+							.any(|id| id == GROUP_ADDON_QWEN3_TTS);
+						let is_idle = inner.lock().unwrap().turn_state == TurnState::Idle;
+						if !already_ready || (installed_qwen && is_idle) {
+							Self::spawn_engine_load(
+								&rt_handle,
+								cfg,
+								providers,
+								engine_loading,
+								ui_tx,
+							);
+						} else if installed_qwen {
+							let _ = ui_tx.send(PipelineEvent::StatusMessage(
+								"Qwen3-TTS installed. Reload engines in Settings when idle to activate it."
+									.into(),
+							));
+						}
+					}
+				}
+				Ok(BootstrapOutcome::Paused {
+					completed_files,
+					total_files,
+					..
+				}) => {
+					let mut progress = last_progress.unwrap_or_else(|| BootstrapProgress {
+						phase: BootstrapPhase::Paused,
+						overall_downloaded_bytes: 0,
+						overall_total_bytes: 0,
+						current_group_id: None,
+						current_file_label: String::new(),
+						current_file_downloaded_bytes: 0,
+						current_file_total_bytes: 0,
+						resumed_from_bytes: 0,
+						speed_bytes_per_sec: 0.0,
+						eta_seconds: None,
+						active_source_host: String::new(),
+						completed_files,
+						total_files,
+						groups: Vec::new(),
+						message: "Download paused.".into(),
+					});
+					progress.phase = BootstrapPhase::Paused;
+					let _ = ui_tx.send(PipelineEvent::BootstrapPaused(Box::new(progress)));
+				}
+				Err(err) => {
+					let _ = ui_tx.send(PipelineEvent::BootstrapFailed {
+						error: err.to_string(),
+						progress: last_progress.map(Box::new),
+					});
+				}
+			}
+		});
+	}
+
+	pub fn pause_asset_download(&self) {
+		if let Some(token) = self.download_cancel.lock().unwrap().as_ref() {
+			token.store(true, Ordering::Release);
+		}
+	}
+
+	pub fn retry_load_engines(&self) {
+		let inventory = inspect_bootstrap_inventory(&self.config);
+		if inventory.needs_core_setup {
+			let _ = self
+				.ui_tx
+				.send(PipelineEvent::SetupRequired(Box::new(inventory)));
+			return;
+		}
+		Self::spawn_engine_load(
+			self.rt.handle(),
+			Arc::clone(&self.config),
+			Arc::clone(&self.providers),
+			Arc::clone(&self.engine_loading),
+			self.ui_tx.clone(),
+		);
 	}
 
 	fn current_providers(&self) -> Option<Arc<ProviderBundle>> {
@@ -3456,7 +3653,6 @@ mod tests {
 		let providers = ProviderBundle::build_from_config(&cfg).unwrap();
 		let profile = LearnerProfile::default();
 
-		// Write a 10-second 48 kHz mono WAV file.
 		let wav_src = dir.join("sample_48k.wav");
 		let samples_48k: Vec<i16> = (0..480_000)
 			.map(|i| ((i % 100) as i16 - 50) * 200)
@@ -3472,7 +3668,6 @@ mod tests {
 		assert_eq!(clip_sr.0, STANDARD_SAMPLE_RATE_HZ);
 		assert_eq!(clip_samples.len(), 128_000, "clip must be capped to 8 seconds at 16 kHz");
 
-		// Non-WAV without ffmpeg.exe must report a clear Settings guidance error.
 		let mp3_src = dir.join("sample.mp3");
 		std::fs::write(&mp3_src, b"not-real-mp3").unwrap();
 		let err = build_material_card_from_path(&cfg, &providers, &profile, &mp3_src)
@@ -3480,6 +3675,57 @@ mod tests {
 			.expect_err("non-WAV without ffmpeg must fail cleanly");
 		assert!(err.contains("Settings"), "error must tell user FFmpeg can be installed in Settings: {err}");
 
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn async_bootstrap_emits_setup_required_on_empty_offline_dir() {
+		let dir = std::env::temp_dir().join(format!(
+			"roarel_setup_required_{}",
+			uuid::Uuid::now_v7()
+		));
+		std::fs::create_dir_all(&dir).unwrap();
+
+		let raw = roarel_domain::config::AppConfig::parse_str(include_str!(
+			"../../../config.toml"
+		))
+		.unwrap();
+		assert_ne!(raw.active_profile, "mock_dev");
+		let cfg = ResolvedConfig {
+			root_dir: dir.clone(),
+			raw,
+		};
+
+		let store = CoachStore::open(&cfg.sqlite_db_path()).unwrap();
+		let audio = Arc::new(AudioEngine::new_headless());
+		let (orch, rx) = CoachOrchestrator::new_async_bootstrap(cfg, audio, store).unwrap();
+
+		assert!(orch.bootstrap_inventory().needs_core_setup);
+		assert!(!orch.is_ready());
+
+		let ev = rx
+			.recv_timeout(std::time::Duration::from_secs(2))
+			.expect("must emit SetupRequired immediately");
+		match ev {
+			PipelineEvent::SetupRequired(inv) => {
+				assert!(inv.needs_core_setup);
+				assert!(!inv.is_mock_profile);
+				assert!(inv.core_missing_estimated_bytes > 0);
+			}
+			other => panic!("expected PipelineEvent::SetupRequired, got {other:?}"),
+		}
+		assert!(
+			rx.recv_timeout(std::time::Duration::from_millis(120)).is_err(),
+			"must not spawn engine loading or emit EnginesFailed while setup is required"
+		);
+
+		orch.retry_load_engines();
+		let retry_ev = rx
+			.recv_timeout(std::time::Duration::from_secs(1))
+			.expect("retry_load_engines must re-emit SetupRequired when assets still missing");
+		assert!(matches!(retry_ev, PipelineEvent::SetupRequired(_)));
+
+		drop(orch);
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 }

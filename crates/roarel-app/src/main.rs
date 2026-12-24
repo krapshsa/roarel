@@ -44,11 +44,7 @@ fn configure_portable_runtime_env(config_path: &Path) {
 	};
 	let runtime_bin = root.join("runtime").join("bin");
 	let ort_dll = runtime_bin.join("onnxruntime.dll");
-	if !ort_dll.exists() {
-		return;
-	}
-
-	if std::env::var_os("ORT_DYLIB_PATH").is_none() {
+	if ort_dll.exists() && std::env::var_os("ORT_DYLIB_PATH").is_none() {
 		// SAFETY: Called once at the very start of main() before spawning any threads.
 		unsafe {
 			std::env::set_var("ORT_DYLIB_PATH", &ort_dll);

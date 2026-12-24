@@ -297,6 +297,44 @@ pub struct Strings {
 	pub sprint_island_saved_badge: &'static str,
 	pub sprint_reset_btn: &'static str,
 	pub sprint_listen_upgrade_btn: &'static str,
+
+	pub setup_title: &'static str,
+	pub setup_subtitle: &'static str,
+	pub setup_titlebar_pill: &'static str,
+	pub setup_core_section: &'static str,
+	pub setup_optional_section: &'static str,
+	pub setup_optional_hint: &'static str,
+	pub setup_mirror_label: &'static str,
+	pub setup_mirror_auto: &'static str,
+	pub setup_mirror_fast: &'static str,
+	pub setup_mirror_official: &'static str,
+	pub setup_mirror_hint: &'static str,
+	pub setup_start_btn: &'static str,
+	pub setup_resume_btn: &'static str,
+	pub setup_pause_btn: &'static str,
+	pub setup_retry_btn: &'static str,
+	pub setup_rescan_btn: &'static str,
+	pub setup_open_setup_btn: &'static str,
+	pub setup_install_addon_btn: &'static str,
+	pub setup_paused_notice: &'static str,
+	pub setup_overall_progress_label: &'static str,
+	pub setup_current_file_label: &'static str,
+	pub setup_phase_probing: &'static str,
+	pub setup_phase_resolving: &'static str,
+	pub setup_phase_downloading: &'static str,
+	pub setup_phase_extracting: &'static str,
+	pub setup_status_installed: &'static str,
+	pub setup_status_downloading: &'static str,
+	pub setup_status_extracting: &'static str,
+	pub setup_status_paused: &'static str,
+	pub setup_status_partial: &'static str,
+	pub setup_status_pending: &'static str,
+	pub setup_status_failed: &'static str,
+	pub setup_core_ready_badge: &'static str,
+	pub setup_missing_core_hint: &'static str,
+	pub setup_settings_addons_label: &'static str,
+	pub setup_settings_download_missing_btn: &'static str,
+	pub setup_retry_load_engines_btn: &'static str,
 }
 
 pub const ZH_TW: Strings = Strings {
@@ -594,6 +632,44 @@ pub const ZH_TW: Strings = Strings {
 	sprint_island_saved_badge: "已存入 FSRS 對話島嶼 ✓",
 	sprint_reset_btn: "重新開始三輪",
 	sprint_listen_upgrade_btn: "聽母語示範",
+
+	setup_title: "首次啟動初始化",
+	setup_subtitle: "下載離線語音執行環境與核心 AI 模型（支援鏡像自動測速與斷點續傳）",
+	setup_titlebar_pill: "需要初始化",
+	setup_core_section: "核心執行環境與必備模型",
+	setup_optional_section: "選用擴充套件（可日後於設定安裝）",
+	setup_optional_hint: "勾選需要的附加模組，會與核心模型一併下載；未勾選也不影響離線對話與發音診斷。",
+	setup_mirror_label: "下載線路",
+	setup_mirror_auto: "自動測速",
+	setup_mirror_fast: "加速鏡像",
+	setup_mirror_official: "官方直連",
+	setup_mirror_hint: "自動測速會比較 hf-mirror / jsDelivr / gh-proxy 與官方源，失敗時自動切換並從斷點續傳。",
+	setup_start_btn: "開始初始化下載",
+	setup_resume_btn: "繼續斷點續傳",
+	setup_pause_btn: "暫停下載",
+	setup_retry_btn: "重試並續傳",
+	setup_rescan_btn: "重新掃描磁碟",
+	setup_open_setup_btn: "開啟初始化畫面",
+	setup_install_addon_btn: "下載安裝",
+	setup_paused_notice: "已暫停下載。已下載的部分檔案（.part）已保留於本機，隨時可從斷點繼續。",
+	setup_overall_progress_label: "整體進度",
+	setup_current_file_label: "目前檔案",
+	setup_phase_probing: "正在測試最快下載鏡像...",
+	setup_phase_resolving: "正在解析最新 Release 下載連結...",
+	setup_phase_downloading: "正在下載",
+	setup_phase_extracting: "正在解壓縮執行環境...",
+	setup_status_installed: "已安裝",
+	setup_status_downloading: "下載中",
+	setup_status_extracting: "解壓中",
+	setup_status_paused: "已暫停",
+	setup_status_partial: "部分已下載",
+	setup_status_pending: "待下載",
+	setup_status_failed: "失敗",
+	setup_core_ready_badge: "核心執行環境與模型已完整安裝",
+	setup_missing_core_hint: "偵測到缺少必要執行環境或核心模型，請先完成下載後再啟動離線引擎。",
+	setup_settings_addons_label: "選用擴充套件管理",
+	setup_settings_download_missing_btn: "下載缺少的核心檔案",
+	setup_retry_load_engines_btn: "重新載入引擎",
 };
 
 pub const ZH_CN: Strings = Strings {
@@ -891,6 +967,44 @@ pub const ZH_CN: Strings = Strings {
 	sprint_island_saved_badge: "已存入 FSRS 对话岛屿 ✓",
 	sprint_reset_btn: "重新开始三轮",
 	sprint_listen_upgrade_btn: "听母语示范",
+
+	setup_title: "首次启动初始化",
+	setup_subtitle: "下载离线语音运行环境与核心 AI 模型（支持镜像自动测速与断点续传）",
+	setup_titlebar_pill: "需要初始化",
+	setup_core_section: "核心运行环境与必备模型",
+	setup_optional_section: "可选扩展套件（可日后在设置中安装）",
+	setup_optional_hint: "勾选需要的附加模块，将与核心模型一并下载；不勾选也不影响离线对话与发音诊断。",
+	setup_mirror_label: "下载线路",
+	setup_mirror_auto: "自动测速",
+	setup_mirror_fast: "加速镜像",
+	setup_mirror_official: "官方直连",
+	setup_mirror_hint: "自动测速会比较 hf-mirror / jsDelivr / gh-proxy 与官方源，失败时自动切换并从断点续传。",
+	setup_start_btn: "开始初始化下载",
+	setup_resume_btn: "继续断点续传",
+	setup_pause_btn: "暂停下载",
+	setup_retry_btn: "重试并续传",
+	setup_rescan_btn: "重新扫描磁盘",
+	setup_open_setup_btn: "打开初始化界面",
+	setup_install_addon_btn: "下载安装",
+	setup_paused_notice: "已暂停下载。已下载的部分文件（.part）已保留在本地，随时可从断点继续。",
+	setup_overall_progress_label: "总体进度",
+	setup_current_file_label: "当前文件",
+	setup_phase_probing: "正在测试最快下载镜像...",
+	setup_phase_resolving: "正在解析最新 Release 下载链接...",
+	setup_phase_downloading: "正在下载",
+	setup_phase_extracting: "正在解压运行环境...",
+	setup_status_installed: "已安装",
+	setup_status_downloading: "下载中",
+	setup_status_extracting: "解压中",
+	setup_status_paused: "已暂停",
+	setup_status_partial: "部分已下载",
+	setup_status_pending: "待下载",
+	setup_status_failed: "失败",
+	setup_core_ready_badge: "核心运行环境与模型已完整安装",
+	setup_missing_core_hint: "检测到缺少必要运行环境或核心模型，请先完成下载后再启动离线引擎。",
+	setup_settings_addons_label: "可选扩展套件管理",
+	setup_settings_download_missing_btn: "下载缺少的核心文件",
+	setup_retry_load_engines_btn: "重新加载引擎",
 };
 
 pub const EN: Strings = Strings {
@@ -1188,6 +1302,44 @@ pub const EN: Strings = Strings {
 	sprint_island_saved_badge: "Saved to FSRS Islands ✓",
 	sprint_reset_btn: "Restart 3 Rounds",
 	sprint_listen_upgrade_btn: "Listen Native",
+
+	setup_title: "First-Run Setup",
+	setup_subtitle: "Download offline speech runtimes & core AI models with smart mirror selection and resumable downloads",
+	setup_titlebar_pill: "Setup needed",
+	setup_core_section: "Core Runtimes & Required Models",
+	setup_optional_section: "Optional Add-ons (Install Anytime in Settings)",
+	setup_optional_hint: "Select any extras to bundle now. Leaving them unchecked keeps first-run setup lean without affecting offline coaching.",
+	setup_mirror_label: "Download Source",
+	setup_mirror_auto: "Auto Fastest",
+	setup_mirror_fast: "Fast Mirror",
+	setup_mirror_official: "Official Direct",
+	setup_mirror_hint: "Auto probes hf-mirror, jsDelivr, gh-proxy, and official hosts, falling back and resuming via HTTP Range on errors.",
+	setup_start_btn: "Start Initialization",
+	setup_resume_btn: "Resume Download",
+	setup_pause_btn: "Pause",
+	setup_retry_btn: "Retry / Resume",
+	setup_rescan_btn: "Rescan Disk",
+	setup_open_setup_btn: "Open Setup",
+	setup_install_addon_btn: "Install",
+	setup_paused_notice: "Download paused. Partial .part files are saved on disk so you can resume from the exact byte offset later.",
+	setup_overall_progress_label: "Overall Progress",
+	setup_current_file_label: "Current File",
+	setup_phase_probing: "Probing fastest download mirrors...",
+	setup_phase_resolving: "Resolving latest release archive URL...",
+	setup_phase_downloading: "Downloading",
+	setup_phase_extracting: "Extracting runtime binaries...",
+	setup_status_installed: "Installed",
+	setup_status_downloading: "Downloading",
+	setup_status_extracting: "Extracting",
+	setup_status_paused: "Paused",
+	setup_status_partial: "Partial",
+	setup_status_pending: "Pending",
+	setup_status_failed: "Failed",
+	setup_core_ready_badge: "All core runtimes and models installed",
+	setup_missing_core_hint: "Core runtimes or models are missing. Download them to start offline speech coaching.",
+	setup_settings_addons_label: "Optional Add-ons",
+	setup_settings_download_missing_btn: "Download Missing Core Assets",
+	setup_retry_load_engines_btn: "Reload Engines",
 };
 
 pub fn strings(locale: UiLocale) -> &'static Strings {
@@ -1745,6 +1897,97 @@ pub fn fmt_update_downloading(
 	}
 }
 
+pub fn fmt_bootstrap_resumed(locale: UiLocale, resumed_human: &str) -> String {
+	match locale {
+		UiLocale::ZhTw => format!("已從 {resumed_human} 斷點續傳"),
+		UiLocale::ZhCn => format!("已从 {resumed_human} 断点续传"),
+		UiLocale::En => format!("Resumed from {resumed_human}"),
+	}
+}
+
+pub fn fmt_bootstrap_overall(
+	locale: UiLocale,
+	downloaded_human: &str,
+	total_human: &str,
+	completed_files: usize,
+	total_files: usize,
+) -> String {
+	match locale {
+		UiLocale::ZhTw => {
+			format!("{downloaded_human} / {total_human} · {completed_files}/{total_files} 個檔案")
+		}
+		UiLocale::ZhCn => {
+			format!("{downloaded_human} / {total_human} · {completed_files}/{total_files} 个文件")
+		}
+		UiLocale::En => {
+			format!("{downloaded_human} / {total_human} · {completed_files}/{total_files} files")
+		}
+	}
+}
+
+pub fn fmt_bootstrap_speed_eta(
+	locale: UiLocale,
+	speed_mb_s: f64,
+	eta_human: Option<&str>,
+) -> String {
+	let speed = if speed_mb_s >= 0.05 {
+		format!("{speed_mb_s:.1} MB/s")
+	} else {
+		"— MB/s".to_string()
+	};
+	match (locale, eta_human) {
+		(UiLocale::ZhTw, Some(eta)) => format!("{speed} · 預估剩餘 {eta}"),
+		(UiLocale::ZhCn, Some(eta)) => format!("{speed} · 预计剩余 {eta}"),
+		(UiLocale::En, Some(eta)) => format!("{speed} · ETA {eta}"),
+		(_, None) => speed,
+	}
+}
+
+pub fn fmt_bootstrap_remaining(
+	locale: UiLocale,
+	missing_human: &str,
+	partial_human: Option<&str>,
+) -> String {
+	match (locale, partial_human) {
+		(UiLocale::ZhTw, Some(part)) => {
+			format!("尚需下載約 {missing_human}（已暫存 {part} 可直接續傳）")
+		}
+		(UiLocale::ZhCn, Some(part)) => {
+			format!("还需下载约 {missing_human}（已缓存 {part} 可直接续传）")
+		}
+		(UiLocale::En, Some(part)) => {
+			format!("~{missing_human} remaining ({part} cached on disk for resume)")
+		}
+		(UiLocale::ZhTw, None) => format!("預估需下載約 {missing_human}"),
+		(UiLocale::ZhCn, None) => format!("预计需下载约 {missing_human}"),
+		(UiLocale::En, None) => format!("Estimated download: ~{missing_human}"),
+	}
+}
+
+pub fn fmt_bootstrap_source_host(locale: UiLocale, host: &str) -> String {
+	match locale {
+		UiLocale::ZhTw => format!("來源：{host}"),
+		UiLocale::ZhCn => format!("来源：{host}"),
+		UiLocale::En => format!("Source: {host}"),
+	}
+}
+
+pub fn fmt_bootstrap_group_pct(locale: UiLocale, pct: u8) -> String {
+	match locale {
+		UiLocale::ZhTw => format!("下載中 {pct}%"),
+		UiLocale::ZhCn => format!("下载中 {pct}%"),
+		UiLocale::En => format!("Downloading {pct}%"),
+	}
+}
+
+pub fn fmt_bootstrap_group_partial(locale: UiLocale, partial_human: &str) -> String {
+	match locale {
+		UiLocale::ZhTw => format!("已暫存 {partial_human}"),
+		UiLocale::ZhCn => format!("已缓存 {partial_human}"),
+		UiLocale::En => format!("Partial {partial_human}"),
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -2037,6 +2280,43 @@ mod tests {
 			("sprint_island_saved_badge", s.sprint_island_saved_badge),
 			("sprint_reset_btn", s.sprint_reset_btn),
 			("sprint_listen_upgrade_btn", s.sprint_listen_upgrade_btn),
+			("setup_title", s.setup_title),
+			("setup_subtitle", s.setup_subtitle),
+			("setup_titlebar_pill", s.setup_titlebar_pill),
+			("setup_core_section", s.setup_core_section),
+			("setup_optional_section", s.setup_optional_section),
+			("setup_optional_hint", s.setup_optional_hint),
+			("setup_mirror_label", s.setup_mirror_label),
+			("setup_mirror_auto", s.setup_mirror_auto),
+			("setup_mirror_fast", s.setup_mirror_fast),
+			("setup_mirror_official", s.setup_mirror_official),
+			("setup_mirror_hint", s.setup_mirror_hint),
+			("setup_start_btn", s.setup_start_btn),
+			("setup_resume_btn", s.setup_resume_btn),
+			("setup_pause_btn", s.setup_pause_btn),
+			("setup_retry_btn", s.setup_retry_btn),
+			("setup_rescan_btn", s.setup_rescan_btn),
+			("setup_open_setup_btn", s.setup_open_setup_btn),
+			("setup_install_addon_btn", s.setup_install_addon_btn),
+			("setup_paused_notice", s.setup_paused_notice),
+			("setup_overall_progress_label", s.setup_overall_progress_label),
+			("setup_current_file_label", s.setup_current_file_label),
+			("setup_phase_probing", s.setup_phase_probing),
+			("setup_phase_resolving", s.setup_phase_resolving),
+			("setup_phase_downloading", s.setup_phase_downloading),
+			("setup_phase_extracting", s.setup_phase_extracting),
+			("setup_status_installed", s.setup_status_installed),
+			("setup_status_downloading", s.setup_status_downloading),
+			("setup_status_extracting", s.setup_status_extracting),
+			("setup_status_paused", s.setup_status_paused),
+			("setup_status_partial", s.setup_status_partial),
+			("setup_status_pending", s.setup_status_pending),
+			("setup_status_failed", s.setup_status_failed),
+			("setup_core_ready_badge", s.setup_core_ready_badge),
+			("setup_missing_core_hint", s.setup_missing_core_hint),
+			("setup_settings_addons_label", s.setup_settings_addons_label),
+			("setup_settings_download_missing_btn", s.setup_settings_download_missing_btn),
+			("setup_retry_load_engines_btn", s.setup_retry_load_engines_btn),
 		]
 	}
 
@@ -2367,6 +2647,22 @@ mod tests {
 		assert_eq!(
 			fmt_update_downloading(UiLocale::En, "0.2.0", 13_002_342, None),
 			"Downloading v0.2.0 (12.4 MB)"
+		);
+		assert_eq!(
+			fmt_bootstrap_resumed(UiLocale::En, "42.0 MB"),
+			"Resumed from 42.0 MB"
+		);
+		assert_eq!(
+			fmt_bootstrap_overall(UiLocale::ZhTw, "1.20 GB", "9.80 GB", 3, 20),
+			"1.20 GB / 9.80 GB · 3/20 個檔案"
+		);
+		assert_eq!(
+			fmt_bootstrap_speed_eta(UiLocale::En, 18.4, Some("4m 12s")),
+			"18.4 MB/s · ETA 4m 12s"
+		);
+		assert_eq!(
+			fmt_bootstrap_remaining(UiLocale::ZhCn, "7.50 GB", Some("120.0 MB")),
+			"还需下载约 7.50 GB（已缓存 120.0 MB 可直接续传）"
 		);
 	}
 }

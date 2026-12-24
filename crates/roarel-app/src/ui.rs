@@ -33,6 +33,11 @@ use roarel_domain::models::{
 };
 use roarel_domain::prosody::ShadowingOverlay;
 use roarel_domain::turn_fsm::TurnState;
+use roarel_providers::assets::{
+	AssetGroupId, AssetGroupStatus, AssetInstallState, AssetTier, BootstrapInventory,
+	BootstrapPhase, BootstrapProgress, GroupProgressStatus, MirrorPreference, format_bytes_human,
+	format_eta_human,
+};
 use roarel_providers::kokoro_tts::{KOKORO_VOICE_PRESETS, hvpt_voice_ids_for_accent};
 use roarel_providers::registry::InstalledRuntimeInfo;
 use gpui::{
@@ -97,8 +102,74 @@ const SPEECH_RATES: &[f32] = &[0.85, 1.0, 1.15];
 const MISSION_TURN_OPTIONS: &[u8] = &[3, 5, 8];
 const PROFICIENCY_LEVELS: &[&str] = &["A2", "B1-B2", "C1"];
 
+#[derive(Debug, Clone)]
+enum BootstrapUiState {
+	NotNeeded,
+	NeedsSetup,
+	Downloading(BootstrapProgress),
+	Paused(BootstrapProgress),
+	Failed {
+		error: String,
+		progress: Option<BootstrapProgress>,
+	},
+}
+
+impl BootstrapUiState {
+	fn is_downloading(&self) -> bool {
+		matches!(self, Self::Downloading(_))
+	}
+
+	fn progress(&self) -> Option<&BootstrapProgress> {
+		match self {
+			Self::Downloading(p) | Self::Paused(p) => Some(p),
+			Self::Failed { progress, .. } => progress.as_ref(),
+			Self::NotNeeded | Self::NeedsSetup => None,
+		}
+	}
+
+	fn on_setup_required(&mut self) {
+		if !self.is_downloading() {
+			*self = Self::NeedsSetup;
+		}
+	}
+
+	fn on_progress(&mut self, progress: BootstrapProgress) {
+		*self = Self::Downloading(progress);
+	}
+
+	fn on_paused(&mut self, progress: BootstrapProgress) {
+		*self = Self::Paused(progress);
+	}
+
+	fn on_failed(&mut self, error: String, progress: Option<BootstrapProgress>) {
+		*self = Self::Failed { error, progress };
+	}
+
+	fn on_completed(&mut self, still_needs_core_setup: bool) {
+		*self = if still_needs_core_setup {
+			Self::NeedsSetup
+		} else {
+			Self::NotNeeded
+		};
+	}
+}
+
+fn progress_fraction(downloaded: u64, total: u64) -> f32 {
+	if total == 0 {
+		return 0.0;
+	}
+	(downloaded as f64 / total as f64).clamp(0.0, 1.0) as f32
+}
+
+fn progress_percent(downloaded: u64, total: u64) -> u8 {
+	(progress_fraction(downloaded, total) * 100.0)
+		.round()
+		.clamp(0.0, 100.0) as u8
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivePage {
+	Setup,
 	Chat,
 	Settings(SettingsCategory),
 }
@@ -354,6 +425,10 @@ pub struct SpeakingCoachView {
 	status_banner: SharedString,
 	active_profile_name: SharedString,
 	runtime_info: InstalledRuntimeInfo,
+	bootstrap_inventory: BootstrapInventory,
+	bootstrap_state: BootstrapUiState,
+	bootstrap_mirror: MirrorPreference,
+	selected_optional_addons: HashSet<AssetGroupId>,
 	audio_hw_label: SharedString,
 	app_update: AppUpdateState,
 	update_tx: mpsc::Sender<UpdateEvent>,
@@ -371,6 +446,7 @@ impl SpeakingCoachView {
 	) -> Self {
 		let settings = orchestrator.settings();
 		let runtime_info = orchestrator.runtime_info();
+		let bootstrap_inventory = orchestrator.bootstrap_inventory();
 		let locale = settings.ui_locale;
 		let s = i18n::strings(locale);
 
@@ -461,6 +537,17 @@ impl SpeakingCoachView {
 		.detach();
 
 		let chat_scroll_ctrl = ChatScrollController::new(!turns.is_empty());
+		let needs_setup = bootstrap_inventory.needs_core_setup;
+		let initial_page = if needs_setup {
+			ActivePage::Setup
+		} else {
+			ActivePage::Chat
+		};
+		let initial_bootstrap_state = if needs_setup {
+			BootstrapUiState::NeedsSetup
+		} else {
+			BootstrapUiState::NotNeeded
+		};
 
 		Self {
 			orchestrator,
@@ -470,7 +557,7 @@ impl SpeakingCoachView {
 			composer: TextInputState::new(),
 			chat_scroll: ScrollHandle::new(),
 			chat_scroll_ctrl,
-			active_page: ActivePage::Chat,
+			active_page: initial_page,
 			last_settings_category: SettingsCategory::General,
 			active_modal: None,
 			settings,
@@ -514,20 +601,26 @@ impl SpeakingCoachView {
 			hvpt_voice_cursor: 0,
 			hvpt_last_pair_key: None,
 			engines_ready,
-			loading_banner: if engines_ready {
+			loading_banner: if engines_ready || needs_setup {
 				None
 			} else {
 				Some(SharedString::from(s.status_starting_engines))
 			},
 			turn_state: TurnState::Idle,
 			waveform,
-			status_banner: SharedString::from(if engines_ready {
+			status_banner: SharedString::from(if needs_setup {
+				s.setup_subtitle
+			} else if engines_ready {
 				s.status_ready
 			} else {
 				s.status_loading_models
 			}),
 			active_profile_name: SharedString::from(active_profile_name),
 			runtime_info,
+			bootstrap_inventory,
+			bootstrap_state: initial_bootstrap_state,
+			bootstrap_mirror: MirrorPreference::Auto,
+			selected_optional_addons: HashSet::new(),
 			audio_hw_label: SharedString::from(if has_audio_hw {
 				s.sidebar_audio_ready
 			} else {
@@ -825,8 +918,29 @@ impl SpeakingCoachView {
 		}
 		let cat = category.unwrap_or(self.last_settings_category);
 		self.runtime_info = self.orchestrator.runtime_info();
+		self.bootstrap_inventory = self.orchestrator.bootstrap_inventory();
 		self.last_settings_category = cat;
 		self.active_page = ActivePage::Settings(cat);
+		window.focus(&self.root_focus, cx);
+		cx.notify();
+	}
+
+	fn open_setup_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		self.confirm_delete_session_id = None;
+		if self.active_modal.is_some() {
+			self.cancel_active_review_recording();
+			self.cancel_word_drill_recording();
+			self.confirm_clear_old_sessions = false;
+			self.confirm_clear_reviews = false;
+			self.return_to_modal = None;
+			self.active_modal = None;
+			if self.is_demo_playing {
+				self.stop_demo_playback(cx);
+			}
+		}
+		self.runtime_info = self.orchestrator.runtime_info();
+		self.bootstrap_inventory = self.orchestrator.bootstrap_inventory();
+		self.active_page = ActivePage::Setup;
 		window.focus(&self.root_focus, cx);
 		cx.notify();
 	}
@@ -843,8 +957,97 @@ impl SpeakingCoachView {
 		if self.is_demo_playing {
 			self.stop_demo_playback(cx);
 		}
-		self.active_page = ActivePage::Chat;
+		self.active_page = if self.bootstrap_inventory.needs_core_setup {
+			ActivePage::Setup
+		} else {
+			ActivePage::Chat
+		};
 		window.focus(&self.root_focus, cx);
+		cx.notify();
+	}
+
+	fn set_bootstrap_mirror(&mut self, mirror: MirrorPreference, cx: &mut Context<Self>) {
+		if self.bootstrap_state.is_downloading() {
+			return;
+		}
+		self.bootstrap_mirror = mirror;
+		cx.notify();
+	}
+
+	fn toggle_optional_addon(&mut self, group_id: AssetGroupId, cx: &mut Context<Self>) {
+		if self.bootstrap_state.is_downloading() {
+			return;
+		}
+		if self.selected_optional_addons.contains(group_id) {
+			self.selected_optional_addons.remove(group_id);
+		} else {
+			self.selected_optional_addons.insert(group_id);
+		}
+		cx.notify();
+	}
+
+	fn start_bootstrap_download(
+		&mut self,
+		optional_override: Option<Vec<String>>,
+		cx: &mut Context<Self>,
+	) {
+		if self.bootstrap_state.is_downloading() {
+			return;
+		}
+		let include_optional_ids = optional_override.unwrap_or_else(|| {
+			self.selected_optional_addons
+				.iter()
+				.map(|id| (*id).to_string())
+				.collect()
+		});
+		let total_est = self.bootstrap_inventory.core_estimated_bytes;
+		let done_est = self.bootstrap_inventory.core_installed_bytes
+			+ self.bootstrap_inventory.core_partial_bytes;
+		self.bootstrap_state.on_progress(BootstrapProgress {
+			phase: BootstrapPhase::ProbingMirrors,
+			overall_downloaded_bytes: done_est,
+			overall_total_bytes: total_est.max(done_est),
+			current_group_id: None,
+			current_file_label: String::new(),
+			current_file_downloaded_bytes: 0,
+			current_file_total_bytes: 0,
+			resumed_from_bytes: 0,
+			speed_bytes_per_sec: 0.0,
+			eta_seconds: None,
+			active_source_host: String::new(),
+			completed_files: 0,
+			total_files: 0,
+			groups: Vec::new(),
+			message: self.strings().setup_phase_probing.to_string(),
+		});
+		self.orchestrator
+			.start_asset_download(self.bootstrap_mirror, include_optional_ids);
+		cx.notify();
+	}
+
+	fn pause_bootstrap_download(&mut self, cx: &mut Context<Self>) {
+		self.orchestrator.pause_asset_download();
+		cx.notify();
+	}
+
+	fn rescan_bootstrap_inventory(&mut self, cx: &mut Context<Self>) {
+		if self.bootstrap_state.is_downloading() {
+			return;
+		}
+		self.bootstrap_inventory = self.orchestrator.bootstrap_inventory();
+		self.runtime_info = self.orchestrator.runtime_info();
+		if !self.bootstrap_inventory.needs_core_setup {
+			self.bootstrap_state.on_completed(false);
+			if self.active_page == ActivePage::Setup {
+				self.active_page = ActivePage::Chat;
+			}
+			if !self.engines_ready {
+				self.loading_banner = Some(SharedString::from(self.strings().status_starting_engines));
+				self.orchestrator.retry_load_engines();
+			}
+		} else {
+			self.bootstrap_state.on_setup_required();
+		}
 		cx.notify();
 	}
 
@@ -1000,6 +1203,49 @@ impl SpeakingCoachView {
 		while let Ok(ev) = self.event_rx.try_recv() {
 			changed = true;
 			match ev {
+				PipelineEvent::SetupRequired(inv) => {
+					self.bootstrap_inventory = *inv;
+					self.runtime_info = self.orchestrator.runtime_info();
+					self.engines_ready = false;
+					self.loading_banner = None;
+					self.bootstrap_state.on_setup_required();
+					if !matches!(self.active_page, ActivePage::Settings(_)) {
+						self.active_page = ActivePage::Setup;
+					}
+					self.status_banner = SharedString::from(self.strings().setup_subtitle);
+				}
+				PipelineEvent::BootstrapProgress(prog) => {
+					self.bootstrap_state.on_progress(*prog);
+				}
+				PipelineEvent::BootstrapPaused(prog) => {
+					self.bootstrap_inventory = self.orchestrator.bootstrap_inventory();
+					self.runtime_info = self.orchestrator.runtime_info();
+					self.bootstrap_state.on_paused(*prog);
+					self.status_banner = SharedString::from(self.strings().setup_paused_notice);
+				}
+				PipelineEvent::BootstrapFailed { error, progress } => {
+					self.bootstrap_inventory = self.orchestrator.bootstrap_inventory();
+					self.runtime_info = self.orchestrator.runtime_info();
+					self.status_banner = SharedString::from(error.clone());
+					self.bootstrap_state
+						.on_failed(error, progress.map(|b| *b));
+				}
+				PipelineEvent::BootstrapCompleted(inv) => {
+					self.bootstrap_inventory = *inv;
+					self.runtime_info = self.orchestrator.runtime_info();
+					let still_needs_core = self.bootstrap_inventory.needs_core_setup;
+					self.bootstrap_state.on_completed(still_needs_core);
+					if !still_needs_core && self.active_page == ActivePage::Setup {
+						self.active_page = ActivePage::Chat;
+						if !self.engines_ready {
+							self.loading_banner = Some(SharedString::from(
+								self.strings().status_starting_engines,
+							));
+							self.status_banner =
+								SharedString::from(self.strings().status_loading_models);
+						}
+					}
+				}
 				PipelineEvent::EnginesLoading(msg) => {
 					self.engines_ready = false;
 					self.loading_banner = Some(SharedString::from(msg));
@@ -1007,6 +1253,8 @@ impl SpeakingCoachView {
 				PipelineEvent::EnginesReady => {
 					self.engines_ready = true;
 					self.loading_banner = None;
+					self.runtime_info = self.orchestrator.runtime_info();
+					self.bootstrap_inventory = self.orchestrator.bootstrap_inventory();
 					self.status_banner = SharedString::from(self.strings().status_ready);
 				}
 				PipelineEvent::EnginesFailed(err) => {
@@ -1879,7 +2127,7 @@ impl SpeakingCoachView {
 			return;
 		}
 
-		if self.active_modal.is_some() || matches!(self.active_page, ActivePage::Settings(_)) {
+		if self.active_modal.is_some() || self.active_page != ActivePage::Chat {
 			return;
 		}
 
@@ -1921,7 +2169,7 @@ impl SpeakingCoachView {
 			return;
 		}
 		if self.active_modal.is_some()
-			|| matches!(self.active_page, ActivePage::Settings(_))
+			|| self.active_page != ActivePage::Chat
 			|| self.composer_focus.is_focused(window)
 		{
 			return;
@@ -2401,10 +2649,30 @@ impl SpeakingCoachView {
 			.child(drag_strip);
 
 		{
-			let tone = if self.engines_ready {
-				StatusTone::Good
+			let needs_setup = self.bootstrap_inventory.needs_core_setup;
+			let (tone, pill_label): (StatusTone, SharedString) = if needs_setup {
+				if let BootstrapUiState::Downloading(prog) = &self.bootstrap_state {
+					let pct = progress_percent(
+						prog.overall_downloaded_bytes,
+						prog.overall_total_bytes,
+					);
+					(
+						StatusTone::Info,
+						SharedString::from(i18n::fmt_bootstrap_group_pct(locale, pct)),
+					)
+				} else {
+					(StatusTone::Warn, SharedString::from(s.setup_titlebar_pill))
+				}
+			} else if self.engines_ready {
+				(
+					StatusTone::Good,
+					SharedString::from(self.runtime_info.active_summary.clone()),
+				)
 			} else {
-				StatusTone::Info
+				(
+					StatusTone::Info,
+					SharedString::from(self.runtime_info.active_summary.clone()),
+				)
 			};
 			let c = tone.colors();
 			bar = bar.child(
@@ -2426,11 +2694,15 @@ impl SpeakingCoachView {
 					.flex_shrink_0()
 					.cursor_pointer()
 					.hover(move |st| st.border_color(c.fg))
-					.on_click(cx.listener(|view, _, window, cx| {
-						view.open_settings_page(Some(SettingsCategory::General), window, cx);
+					.on_click(cx.listener(move |view, _, window, cx| {
+						if view.bootstrap_inventory.needs_core_setup {
+							view.open_setup_page(window, cx);
+						} else {
+							view.open_settings_page(Some(SettingsCategory::General), window, cx);
+						}
 					}))
 					.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(c.dot))
-					.child(self.runtime_info.active_summary.clone()),
+					.child(pill_label),
 			);
 		}
 
@@ -6044,6 +6316,234 @@ impl SpeakingCoachView {
 					model_list = model_list.child(render_asset_row(item));
 				}
 
+				let is_downloading = self.bootstrap_state.is_downloading();
+				let show_settings_progress = matches!(
+					self.bootstrap_state,
+					BootstrapUiState::Downloading(_)
+						| BootstrapUiState::Paused(_)
+						| BootstrapUiState::Failed { .. }
+				);
+
+				let core_action_bar: AnyElement = if self.bootstrap_inventory.needs_core_setup {
+					let primary_label = if self.bootstrap_inventory.core_partial_bytes > 0 {
+						s.setup_resume_btn
+					} else {
+						s.setup_settings_download_missing_btn
+					};
+					div()
+						.w_full()
+						.p_3()
+						.rounded_lg()
+						.bg(StatusTone::Warn.colors().bg)
+						.border_1()
+						.border_color(StatusTone::Warn.colors().border)
+						.flex()
+						.flex_col()
+						.gap_2()
+						.child(
+							div()
+								.text_xs()
+								.text_color(StatusTone::Warn.colors().fg)
+								.child(s.setup_missing_core_hint),
+						)
+						.child(
+							div()
+								.flex()
+								.flex_wrap()
+								.items_center()
+								.gap_2()
+								.child(action_button(
+									"settings-download-core",
+									primary_label,
+									ButtonVariant::Primary,
+									!is_downloading,
+									cx.listener(|view, _, _, cx| {
+										view.start_bootstrap_download(Some(Vec::new()), cx);
+									}),
+								))
+								.child(action_button(
+									"settings-open-setup",
+									s.setup_open_setup_btn,
+									ButtonVariant::Subtle,
+									true,
+									cx.listener(|view, _, window, cx| {
+										view.open_setup_page(window, cx);
+									}),
+								))
+								.child(action_button(
+									"settings-rescan-missing",
+									s.setup_rescan_btn,
+									ButtonVariant::Ghost,
+									!is_downloading,
+									cx.listener(|view, _, _, cx| {
+										view.rescan_bootstrap_inventory(cx);
+									}),
+								)),
+						)
+						.into_any_element()
+				} else {
+					div()
+						.w_full()
+						.flex()
+						.flex_wrap()
+						.items_center()
+						.justify_between()
+						.gap_2()
+						.child(status_pill(s.setup_core_ready_badge, StatusTone::Good, true))
+						.child(
+							div()
+								.flex()
+								.flex_wrap()
+								.items_center()
+								.gap_2()
+								.when(!self.engines_ready, |el| {
+									el.child(action_button(
+										"settings-retry-load-engines",
+										s.setup_retry_load_engines_btn,
+										ButtonVariant::Tonal,
+										!is_downloading,
+										cx.listener(|view, _, _, cx| {
+											view.loading_banner = Some(SharedString::from(
+												view.strings().status_starting_engines,
+											));
+											view.orchestrator.retry_load_engines();
+											cx.notify();
+										}),
+									))
+								})
+								.child(action_button(
+									"settings-rescan-ready",
+									s.setup_rescan_btn,
+									ButtonVariant::Subtle,
+									!is_downloading,
+									cx.listener(|view, _, _, cx| {
+										view.rescan_bootstrap_inventory(cx);
+									}),
+								)),
+						)
+						.into_any_element()
+				};
+
+				let mut addons_list = div().flex().flex_col().gap(px(6.0));
+				for group in self
+					.bootstrap_inventory
+					.groups
+					.iter()
+					.filter(|g| g.tier == AssetTier::OptionalAddon)
+				{
+					let group_id = group.id;
+					let is_installed = group.state == AssetInstallState::Installed;
+					let is_this_downloading = match &self.bootstrap_state {
+						BootstrapUiState::Downloading(prog) => {
+							prog.current_group_id == Some(group_id)
+								|| prog.groups.iter().any(|gp| {
+									gp.id == group_id
+										&& matches!(
+											gp.status,
+											GroupProgressStatus::Downloading
+												| GroupProgressStatus::Extracting
+										)
+								})
+						}
+						_ => false,
+					};
+					let size_label = if is_installed && group.installed_bytes > 0 {
+						format_bytes_human(group.installed_bytes)
+					} else {
+						format_bytes_human(group.estimated_bytes)
+					};
+					let action_el: AnyElement = if is_installed {
+						status_pill(s.setup_status_installed, StatusTone::Good, true)
+							.into_any_element()
+					} else if is_this_downloading {
+						action_button(
+							SharedString::from(format!("settings-addon-pause-{group_id}")),
+							s.setup_pause_btn,
+							ButtonVariant::Tinted(StatusTone::Warn),
+							true,
+							cx.listener(|view, _, _, cx| view.pause_bootstrap_download(cx)),
+						)
+						.into_any_element()
+					} else {
+						let btn_label = if group.state == AssetInstallState::Partial {
+							s.setup_resume_btn
+						} else {
+							s.setup_install_addon_btn
+						};
+						action_button(
+							SharedString::from(format!("settings-addon-install-{group_id}")),
+							btn_label,
+							ButtonVariant::Tonal,
+							!is_downloading,
+							cx.listener(move |view, _, _, cx| {
+								view.start_bootstrap_download(
+									Some(vec![group_id.to_string()]),
+									cx,
+								);
+							}),
+						)
+						.into_any_element()
+					};
+					addons_list = addons_list.child(
+						div()
+							.w_full()
+							.px_3()
+							.py_2()
+							.rounded(px(8.0))
+							.bg(theme::bg_elevated())
+							.border_1()
+							.border_color(theme::border_subtle())
+							.flex()
+							.items_center()
+							.justify_between()
+							.gap_3()
+							.child(
+								div()
+									.flex_1()
+									.min_w(px(0.0))
+									.flex()
+									.flex_col()
+									.gap(px(2.0))
+									.child(
+										div()
+											.flex()
+											.items_center()
+											.gap_2()
+											.child(
+												div()
+													.text_xs()
+													.font_weight(FontWeight::MEDIUM)
+													.text_color(theme::text_primary())
+													.child(group.display_name),
+											)
+											.child(
+												div()
+													.text_xs()
+													.text_color(theme::text_muted())
+													.child(size_label),
+											),
+									)
+									.child(
+										div()
+											.text_xs()
+											.text_color(theme::text_muted())
+											.child(group.description),
+									),
+							)
+							.child(
+								div()
+									.flex_shrink_0()
+									.flex()
+									.items_center()
+									.gap_2()
+									.when(!is_installed, |el| {
+										el.child(self.render_bootstrap_group_status_pill(group))
+									})
+									.child(action_el),
+							),
+					);
+				}
+
 				content = content
 					.child(
 						settings_card()
@@ -6059,8 +6559,23 @@ impl SpeakingCoachView {
 										self.runtime_info.format_total_models_size()
 									)),
 							)
+							.child(core_action_bar)
+							.child(self.render_mirror_selector("settings-mirror", cx))
+							.when(show_settings_progress, |el| {
+								el.child(self.render_bootstrap_progress_panel("settings", cx))
+							})
 							.child(
 								div()
+									.pt_1()
+									.text_xs()
+									.font_weight(FontWeight::SEMIBOLD)
+									.text_color(theme::text_secondary())
+									.child(s.setup_settings_addons_label),
+							)
+							.child(addons_list)
+							.child(
+								div()
+									.pt_2()
 									.text_xs()
 									.font_weight(FontWeight::SEMIBOLD)
 									.text_color(theme::text_secondary())
@@ -9309,11 +9824,808 @@ impl SpeakingCoachView {
 			cx,
 		)
 	}
+
+	fn render_mirror_selector(
+		&self,
+		id_prefix: &'static str,
+		cx: &mut Context<Self>,
+	) -> AnyElement {
+		let s = self.strings();
+		let disabled = self.bootstrap_state.is_downloading();
+		let options = [
+			(MirrorPreference::Auto, "auto", s.setup_mirror_auto),
+			(MirrorPreference::FastMirror, "fast", s.setup_mirror_fast),
+			(MirrorPreference::Official, "official", s.setup_mirror_official),
+		];
+		let mut pills = div().flex().flex_wrap().items_center().gap_2();
+		for (pref, slug, label) in options {
+			let active = self.bootstrap_mirror == pref;
+			let pill = option_pill(
+				SharedString::from(format!("{id_prefix}-{slug}")),
+				label,
+				active,
+				cx.listener(move |view, _, _, cx| view.set_bootstrap_mirror(pref, cx)),
+			)
+			.when(disabled, |el| el.opacity(0.45));
+			pills = pills.child(pill);
+		}
+		div()
+			.w_full()
+			.flex()
+			.flex_col()
+			.gap(px(6.0))
+			.child(
+				div()
+					.flex()
+					.flex_wrap()
+					.items_center()
+					.justify_between()
+					.gap_2()
+					.child(
+						div()
+							.text_xs()
+							.font_weight(FontWeight::SEMIBOLD)
+							.text_color(theme::text_secondary())
+							.child(s.setup_mirror_label),
+					)
+					.child(pills),
+			)
+			.child(
+				div()
+					.text_xs()
+					.text_color(theme::text_muted())
+					.child(s.setup_mirror_hint),
+			)
+			.into_any_element()
+	}
+
+	fn render_bootstrap_group_status_pill(&self, group: &AssetGroupStatus) -> AnyElement {
+		let locale = self.locale();
+		let s = self.strings();
+
+		if let Some(prog) = self.bootstrap_state.progress()
+			&& let Some(gp) = prog.groups.iter().find(|g| g.id == group.id)
+		{
+			let (label, tone): (SharedString, StatusTone) = match gp.status {
+				GroupProgressStatus::AlreadyInstalled | GroupProgressStatus::Completed => {
+					(s.setup_status_installed.into(), StatusTone::Good)
+				}
+				GroupProgressStatus::Downloading => {
+					let pct = progress_percent(gp.completed_bytes, gp.total_bytes);
+					(
+						i18n::fmt_bootstrap_group_pct(locale, pct).into(),
+						StatusTone::Info,
+					)
+				}
+				GroupProgressStatus::Extracting => {
+					(s.setup_status_extracting.into(), StatusTone::Primary)
+				}
+				GroupProgressStatus::Paused => (s.setup_status_paused.into(), StatusTone::Warn),
+				GroupProgressStatus::Failed => (s.setup_status_failed.into(), StatusTone::Bad),
+				GroupProgressStatus::Pending => {
+					if group.partial_bytes > 0 {
+						(
+							i18n::fmt_bootstrap_group_partial(
+								locale,
+								&format_bytes_human(group.partial_bytes),
+							)
+							.into(),
+							StatusTone::Warn,
+						)
+					} else {
+						(s.setup_status_pending.into(), StatusTone::Neutral)
+					}
+				}
+			};
+			return status_pill(label, tone, true).into_any_element();
+		}
+
+		let (label, tone): (SharedString, StatusTone) = match group.state {
+			AssetInstallState::Installed => (s.setup_status_installed.into(), StatusTone::Good),
+			AssetInstallState::Partial => {
+				if group.partial_bytes > 0 {
+					(
+						i18n::fmt_bootstrap_group_partial(
+							locale,
+							&format_bytes_human(group.partial_bytes),
+						)
+						.into(),
+						StatusTone::Warn,
+					)
+				} else {
+					(s.setup_status_partial.into(), StatusTone::Warn)
+				}
+			}
+			AssetInstallState::Missing => (s.setup_status_pending.into(), StatusTone::Neutral),
+		};
+		status_pill(label, tone, true).into_any_element()
+	}
+
+	fn render_bootstrap_progress_panel(
+		&self,
+		id_prefix: &'static str,
+		cx: &mut Context<Self>,
+	) -> AnyElement {
+		let locale = self.locale();
+		let s = self.strings();
+
+		let mut panel = div()
+			.w_full()
+			.p_4()
+			.rounded_xl()
+			.bg(theme::bg_card())
+			.border_1()
+			.border_color(theme::border_default())
+			.flex()
+			.flex_col()
+			.gap_3();
+
+		if let Some(prog) = self.bootstrap_state.progress() {
+			let overall_frac =
+				progress_fraction(prog.overall_downloaded_bytes, prog.overall_total_bytes);
+			let overall_pct =
+				progress_percent(prog.overall_downloaded_bytes, prog.overall_total_bytes);
+			let (phase_label, phase_tone, bar_color) = match &self.bootstrap_state {
+				BootstrapUiState::Downloading(p) => match p.phase {
+					BootstrapPhase::ProbingMirrors => {
+						(s.setup_phase_probing, StatusTone::Info, theme::primary())
+					}
+					BootstrapPhase::ResolvingRelease => {
+						(s.setup_phase_resolving, StatusTone::Info, theme::primary())
+					}
+					BootstrapPhase::Extracting => (
+						s.setup_phase_extracting,
+						StatusTone::Primary,
+						theme::primary(),
+					),
+					_ => (
+						s.setup_phase_downloading,
+						StatusTone::Info,
+						theme::primary(),
+					),
+				},
+				BootstrapUiState::Paused(_) => (
+					s.setup_status_paused,
+					StatusTone::Warn,
+					StatusTone::Warn.colors().dot,
+				),
+				BootstrapUiState::Failed { .. } => (
+					s.setup_status_failed,
+					StatusTone::Bad,
+					StatusTone::Bad.colors().dot,
+				),
+				_ => (
+					s.setup_status_installed,
+					StatusTone::Good,
+					StatusTone::Good.colors().dot,
+				),
+			};
+
+			let top_badges = div()
+				.w_full()
+				.flex()
+				.flex_wrap()
+				.items_center()
+				.justify_between()
+				.gap_2()
+				.child(
+					div()
+						.flex()
+						.flex_wrap()
+						.items_center()
+						.gap_2()
+						.child(status_pill(phase_label, phase_tone, true))
+						.when(!prog.active_source_host.is_empty(), |el| {
+							el.child(status_pill(
+								i18n::fmt_bootstrap_source_host(locale, &prog.active_source_host),
+								StatusTone::Neutral,
+								false,
+							))
+						}),
+				)
+				.child(
+					div()
+						.text_sm()
+						.font_weight(FontWeight::SEMIBOLD)
+						.text_color(theme::text_primary())
+						.child(format!("{overall_pct}%")),
+				);
+
+			let speed_mb = prog.speed_bytes_per_sec / 1_048_576.0;
+			let eta_str = prog.eta_seconds.map(format_eta_human);
+			let overall_meta = div()
+				.w_full()
+				.flex()
+				.flex_wrap()
+				.items_center()
+				.justify_between()
+				.gap_2()
+				.child(
+					div()
+						.text_xs()
+						.text_color(theme::text_secondary())
+						.child(format!(
+							"{} · {}",
+							s.setup_overall_progress_label,
+							i18n::fmt_bootstrap_overall(
+								locale,
+								&format_bytes_human(prog.overall_downloaded_bytes),
+								&format_bytes_human(prog.overall_total_bytes),
+								prog.completed_files,
+								prog.total_files,
+							)
+						)),
+				)
+				.child(
+					div()
+						.text_xs()
+						.text_color(theme::text_muted())
+						.child(i18n::fmt_bootstrap_speed_eta(
+							locale,
+							speed_mb,
+							eta_str.as_deref(),
+						)),
+				);
+
+			let overall_bar = div()
+				.w_full()
+				.h(px(8.0))
+				.rounded_full()
+				.bg(theme::bg_elevated())
+				.overflow_hidden()
+				.child(
+					div()
+						.h_full()
+						.w(relative(overall_frac.max(if overall_pct > 0 { 0.01 } else { 0.0 })))
+						.rounded_full()
+						.bg(bar_color),
+				);
+
+			panel = panel.child(top_badges).child(overall_meta).child(overall_bar);
+
+			if !prog.current_file_label.is_empty() {
+				let cur_frac = progress_fraction(
+					prog.current_file_downloaded_bytes,
+					prog.current_file_total_bytes,
+				);
+				let cur_pct = progress_percent(
+					prog.current_file_downloaded_bytes,
+					prog.current_file_total_bytes,
+				);
+				let cur_header = div()
+					.w_full()
+					.flex()
+					.flex_wrap()
+					.items_center()
+					.justify_between()
+					.gap_2()
+					.child(
+						div()
+							.flex()
+							.flex_wrap()
+							.items_center()
+							.gap_2()
+							.child(
+								div()
+									.text_xs()
+									.font_weight(FontWeight::MEDIUM)
+									.text_color(theme::text_primary())
+									.child(format!(
+										"{}: {}",
+										s.setup_current_file_label, prog.current_file_label
+									)),
+							)
+							.when(prog.resumed_from_bytes > 0, |el| {
+								el.child(status_pill(
+									i18n::fmt_bootstrap_resumed(
+										locale,
+										&format_bytes_human(prog.resumed_from_bytes),
+									),
+									StatusTone::Info,
+									false,
+								))
+							}),
+					)
+					.child(
+						div()
+							.text_xs()
+							.text_color(theme::text_muted())
+							.child(format!(
+								"{} / {} ({cur_pct}%)",
+								format_bytes_human(prog.current_file_downloaded_bytes),
+								format_bytes_human(prog.current_file_total_bytes),
+							)),
+					);
+				panel = panel.child(
+					div()
+						.w_full()
+						.p_3()
+						.rounded_lg()
+						.bg(theme::bg_panel())
+						.border_1()
+						.border_color(theme::border_subtle())
+						.flex()
+						.flex_col()
+						.gap_2()
+						.child(cur_header)
+						.child(
+							div()
+								.w_full()
+								.h(px(5.0))
+								.rounded_full()
+								.bg(theme::bg_elevated())
+								.overflow_hidden()
+								.child(
+									div()
+										.h_full()
+										.w(relative(cur_frac))
+										.rounded_full()
+										.bg(theme::primary()),
+								),
+						),
+				);
+			}
+		}
+
+		match &self.bootstrap_state {
+			BootstrapUiState::NeedsSetup => {
+				let selected_opt_bytes: u64 = self
+					.bootstrap_inventory
+					.groups
+					.iter()
+					.filter(|g| {
+						g.tier == AssetTier::OptionalAddon
+							&& g.state != AssetInstallState::Installed
+							&& self.selected_optional_addons.contains(g.id)
+					})
+					.map(|g| g.estimated_bytes.saturating_sub(g.partial_bytes))
+					.sum();
+				let total_remaining = self
+					.bootstrap_inventory
+					.core_missing_estimated_bytes
+					.saturating_add(selected_opt_bytes);
+				let partial_human = if self.bootstrap_inventory.core_partial_bytes > 0 {
+					Some(format_bytes_human(self.bootstrap_inventory.core_partial_bytes))
+				} else {
+					None
+				};
+				let primary_label = if self.bootstrap_inventory.core_partial_bytes > 0 {
+					s.setup_resume_btn
+				} else {
+					s.setup_start_btn
+				};
+				panel = panel
+					.child(
+						div()
+							.text_xs()
+							.text_color(theme::text_secondary())
+							.child(i18n::fmt_bootstrap_remaining(
+								locale,
+								&format_bytes_human(total_remaining),
+								partial_human.as_deref(),
+							)),
+					)
+					.child(
+						div()
+							.flex()
+							.flex_wrap()
+							.items_center()
+							.gap_2()
+							.child(action_button(
+								SharedString::from(format!("{id_prefix}-btn-start")),
+								primary_label,
+								ButtonVariant::Primary,
+								true,
+								cx.listener(|view, _, _, cx| {
+									view.start_bootstrap_download(None, cx);
+								}),
+							))
+							.child(action_button(
+								SharedString::from(format!("{id_prefix}-btn-rescan")),
+								s.setup_rescan_btn,
+								ButtonVariant::Subtle,
+								true,
+								cx.listener(|view, _, _, cx| {
+									view.rescan_bootstrap_inventory(cx);
+								}),
+							)),
+					);
+			}
+			BootstrapUiState::Downloading(_) => {
+				panel = panel.child(
+					div().flex().flex_wrap().items_center().gap_2().child(
+						action_button(
+							SharedString::from(format!("{id_prefix}-btn-pause")),
+							s.setup_pause_btn,
+							ButtonVariant::Tinted(StatusTone::Warn),
+							true,
+							cx.listener(|view, _, _, cx| view.pause_bootstrap_download(cx)),
+						),
+					),
+				);
+			}
+			BootstrapUiState::Paused(_) => {
+				let warn = StatusTone::Warn.colors();
+				panel = panel
+					.child(
+						div()
+							.w_full()
+							.px_3()
+							.py_2()
+							.rounded_lg()
+							.bg(warn.bg)
+							.border_1()
+							.border_color(warn.border)
+							.text_xs()
+							.text_color(warn.fg)
+							.child(s.setup_paused_notice),
+					)
+					.child(
+						div()
+							.flex()
+							.flex_wrap()
+							.items_center()
+							.gap_2()
+							.child(action_button(
+								SharedString::from(format!("{id_prefix}-btn-resume")),
+								s.setup_resume_btn,
+								ButtonVariant::Primary,
+								true,
+								cx.listener(|view, _, _, cx| {
+									view.start_bootstrap_download(None, cx);
+								}),
+							))
+							.child(action_button(
+								SharedString::from(format!("{id_prefix}-btn-rescan-paused")),
+								s.setup_rescan_btn,
+								ButtonVariant::Subtle,
+								true,
+								cx.listener(|view, _, _, cx| {
+									view.rescan_bootstrap_inventory(cx);
+								}),
+							)),
+					);
+			}
+			BootstrapUiState::Failed { error, .. } => {
+				let bad = StatusTone::Bad.colors();
+				panel = panel
+					.child(
+						div()
+							.w_full()
+							.px_3()
+							.py_2()
+							.rounded_lg()
+							.bg(bad.bg)
+							.border_1()
+							.border_color(bad.border)
+							.text_xs()
+							.text_color(bad.fg)
+							.child(error.clone()),
+					)
+					.child(
+						div()
+							.flex()
+							.flex_wrap()
+							.items_center()
+							.gap_2()
+							.child(action_button(
+								SharedString::from(format!("{id_prefix}-btn-retry")),
+								s.setup_retry_btn,
+								ButtonVariant::Primary,
+								true,
+								cx.listener(|view, _, _, cx| {
+									view.start_bootstrap_download(None, cx);
+								}),
+							))
+							.child(action_button(
+								SharedString::from(format!("{id_prefix}-btn-rescan-failed")),
+								s.setup_rescan_btn,
+								ButtonVariant::Subtle,
+								true,
+								cx.listener(|view, _, _, cx| {
+									view.rescan_bootstrap_inventory(cx);
+								}),
+							)),
+					);
+			}
+			BootstrapUiState::NotNeeded => {}
+		}
+
+		panel.into_any_element()
+	}
+
+	fn render_setup_page(&self, cx: &mut Context<Self>) -> AnyElement {
+		let locale = self.locale();
+		let s = self.strings();
+		let is_downloading = self.bootstrap_state.is_downloading();
+
+		let mut lang_pills = div().flex().flex_wrap().items_center().gap_2();
+		for loc in UiLocale::ALL {
+			lang_pills = lang_pills.child(option_pill(
+				SharedString::from(format!("setup-lang-{}", loc.code())),
+				loc.native_name(),
+				locale == loc,
+				cx.listener(move |view, _, _, cx| view.set_locale(loc, cx)),
+			));
+		}
+
+		let header = div()
+			.w_full()
+			.flex()
+			.flex_wrap()
+			.items_center()
+			.justify_between()
+			.gap_3()
+			.child(
+				div()
+					.flex_1()
+					.min_w(px(240.0))
+					.flex()
+					.items_center()
+					.gap_3()
+					.child(
+						img(Arc::clone(&APP_ICON))
+							.size(px(38.0))
+							.rounded_xl()
+							.flex_shrink_0(),
+					)
+					.child(
+						div()
+							.flex()
+							.flex_col()
+							.gap(px(2.0))
+							.child(
+								div()
+									.text_xl()
+									.font_weight(FontWeight::SEMIBOLD)
+									.text_color(theme::text_primary())
+									.child(s.setup_title),
+							)
+							.child(
+								div()
+									.text_xs()
+									.text_color(theme::text_secondary())
+									.child(s.setup_subtitle),
+							),
+					),
+			)
+			.child(lang_pills);
+
+		let setup_card = || {
+			div()
+				.w_full()
+				.p_5()
+				.rounded_xl()
+				.bg(theme::bg_panel())
+				.border_1()
+				.border_color(theme::border_subtle())
+				.flex()
+				.flex_col()
+				.gap_3()
+		};
+
+		let mut core_rows = div().flex().flex_col().gap(px(8.0));
+		for group in self
+			.bootstrap_inventory
+			.groups
+			.iter()
+			.filter(|g| g.tier.is_core())
+		{
+			let size_text = if group.state == AssetInstallState::Installed && group.installed_bytes > 0
+			{
+				format_bytes_human(group.installed_bytes)
+			} else {
+				format_bytes_human(group.estimated_bytes)
+			};
+			core_rows = core_rows.child(
+				div()
+					.w_full()
+					.px_3()
+					.py(px(10.0))
+					.rounded_lg()
+					.bg(theme::bg_card())
+					.border_1()
+					.border_color(theme::border_subtle())
+					.flex()
+					.items_center()
+					.justify_between()
+					.gap_3()
+					.child(
+						div()
+							.flex_1()
+							.min_w(px(0.0))
+							.flex()
+							.flex_col()
+							.gap(px(2.0))
+							.child(
+								div()
+									.text_sm()
+									.font_weight(FontWeight::MEDIUM)
+									.text_color(theme::text_primary())
+									.child(group.display_name),
+							)
+							.child(
+								div()
+									.text_xs()
+									.text_color(theme::text_muted())
+									.child(group.description),
+							),
+					)
+					.child(
+						div()
+							.flex_shrink_0()
+							.flex()
+							.items_center()
+							.gap_2()
+							.child(
+								div()
+									.text_xs()
+									.text_color(theme::text_muted())
+									.child(size_text),
+							)
+							.child(self.render_bootstrap_group_status_pill(group)),
+					),
+			);
+		}
+
+		let mut optional_rows = div().flex().flex_col().gap(px(8.0));
+		for group in self
+			.bootstrap_inventory
+			.groups
+			.iter()
+			.filter(|g| g.tier == AssetTier::OptionalAddon)
+		{
+			let group_id = group.id;
+			let is_installed = group.state == AssetInstallState::Installed;
+			let checked = is_installed || self.selected_optional_addons.contains(group_id);
+			let clickable = !is_downloading && !is_installed;
+			let size_text = if is_installed && group.installed_bytes > 0 {
+				format_bytes_human(group.installed_bytes)
+			} else {
+				format_bytes_human(group.estimated_bytes)
+			};
+			let checkbox = div()
+				.w(px(18.0))
+				.h(px(18.0))
+				.rounded(px(5.0))
+				.border_1()
+				.flex()
+				.items_center()
+				.justify_center()
+				.flex_shrink_0()
+				.text_xs()
+				.font_weight(FontWeight::BOLD)
+				.when(checked, |el| {
+					el.bg(theme::primary())
+						.border_color(theme::primary())
+						.text_color(theme::on_primary())
+						.child("✓")
+				})
+				.when(!checked, |el| {
+					el.bg(theme::bg_elevated())
+						.border_color(theme::border_strong())
+				});
+
+			optional_rows = optional_rows.child(
+				div()
+					.id(SharedString::from(format!("setup-addon-{group_id}")))
+					.w_full()
+					.px_3()
+					.py(px(10.0))
+					.rounded_lg()
+					.bg(theme::bg_card())
+					.border_1()
+					.border_color(if checked && !is_installed {
+						theme::primary_container_border()
+					} else {
+						theme::border_subtle()
+					})
+					.flex()
+					.items_center()
+					.justify_between()
+					.gap_3()
+					.when(clickable, |el| {
+						el.cursor_pointer()
+							.hover(|st| st.bg(theme::bg_hover()))
+							.on_click(cx.listener(move |view, _, _, cx| {
+								view.toggle_optional_addon(group_id, cx);
+							}))
+					})
+					.when(!clickable && !is_installed, |el| el.opacity(0.6))
+					.child(
+						div()
+							.flex_1()
+							.min_w(px(0.0))
+							.flex()
+							.items_center()
+							.gap_3()
+							.child(checkbox)
+							.child(
+								div()
+									.flex_1()
+									.min_w(px(0.0))
+									.flex()
+									.flex_col()
+									.gap(px(2.0))
+									.child(
+										div()
+											.text_sm()
+											.font_weight(FontWeight::MEDIUM)
+											.text_color(theme::text_primary())
+											.child(group.display_name),
+									)
+									.child(
+										div()
+											.text_xs()
+											.text_color(theme::text_muted())
+											.child(group.description),
+									),
+							),
+					)
+					.child(
+						div()
+							.flex_shrink_0()
+							.flex()
+							.items_center()
+							.gap_2()
+							.child(
+								div()
+									.text_xs()
+									.text_color(theme::text_muted())
+									.child(size_text),
+							)
+							.child(self.render_bootstrap_group_status_pill(group)),
+					),
+			);
+		}
+
+		div()
+			.id("setup-page-scroll")
+			.flex_1()
+			.min_h(px(0.0))
+			.w_full()
+			.overflow_y_scroll()
+			.px_6()
+			.py_6()
+			.child(
+				div()
+					.w_full()
+					.max_w(px(820.0))
+					.mx_auto()
+					.flex()
+					.flex_col()
+					.gap_5()
+					.child(header)
+					.child(
+						setup_card()
+							.child(self.render_mirror_selector("setup-mirror", cx))
+							.child(self.render_bootstrap_progress_panel("setup", cx)),
+					)
+					.child(
+						setup_card()
+							.child(section_label(s.setup_core_section))
+							.child(core_rows),
+					)
+					.child(
+						setup_card()
+							.child(section_label(s.setup_optional_section))
+							.child(
+								div()
+									.text_xs()
+									.text_color(theme::text_muted())
+									.child(s.setup_optional_hint),
+							)
+							.child(optional_rows),
+					),
+			)
+			.into_any_element()
+	}
 }
 
 impl Render for SpeakingCoachView {
 	fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
 		let workspace_body = match self.active_page {
+			ActivePage::Setup => self.render_setup_page(cx),
 			ActivePage::Settings(category) => self.render_settings_page(category, cx),
 			ActivePage::Chat => {
 				if self.chat_scroll_ctrl.take_should_scroll_to_bottom() {
@@ -9868,5 +11180,84 @@ mod tests {
 		ctrl.on_user_scroll(80.0, -200.0, 500.0);
 		ctrl.request_force_bottom();
 		assert!(ctrl.take_should_scroll_to_bottom());
+	}
+
+	fn sample_bootstrap_progress(
+		phase: BootstrapPhase,
+		downloaded: u64,
+		total: u64,
+	) -> BootstrapProgress {
+		BootstrapProgress {
+			phase,
+			overall_downloaded_bytes: downloaded,
+			overall_total_bytes: total,
+			current_group_id: Some(roarel_providers::assets::GROUP_MODEL_LLM),
+			current_file_label: "Gemma 4 12B".into(),
+			current_file_downloaded_bytes: downloaded,
+			current_file_total_bytes: total,
+			resumed_from_bytes: 0,
+			speed_bytes_per_sec: 12_582_912.0,
+			eta_seconds: Some(120),
+			active_source_host: "hf-mirror.com".into(),
+			completed_files: 1,
+			total_files: 4,
+			groups: Vec::new(),
+			message: "Downloading".into(),
+		}
+	}
+
+	#[test]
+	fn progress_fraction_and_percent_clamp_and_handle_zero_total() {
+		assert_eq!(progress_fraction(0, 0), 0.0);
+		assert_eq!(progress_percent(0, 0), 0);
+		assert_eq!(progress_percent(500, 1000), 50);
+		assert_eq!(progress_percent(1500, 1000), 100);
+		assert!((progress_fraction(250, 1000) - 0.25).abs() < 1e-6);
+	}
+
+	#[test]
+	fn bootstrap_ui_state_transitions_cleanly_across_lifecycle() {
+		let mut state = BootstrapUiState::NotNeeded;
+		assert!(!state.is_downloading());
+		assert!(state.progress().is_none());
+
+		state.on_setup_required();
+		assert!(matches!(state, BootstrapUiState::NeedsSetup));
+
+		state.on_progress(sample_bootstrap_progress(
+			BootstrapPhase::Downloading,
+			256,
+			1024,
+		));
+		assert!(state.is_downloading());
+		assert_eq!(state.progress().unwrap().overall_downloaded_bytes, 256);
+
+		state.on_setup_required();
+		assert!(state.is_downloading());
+
+		state.on_paused(sample_bootstrap_progress(BootstrapPhase::Paused, 512, 1024));
+		assert!(!state.is_downloading());
+		assert!(matches!(state, BootstrapUiState::Paused(_)));
+		assert_eq!(state.progress().unwrap().overall_downloaded_bytes, 512);
+
+		state.on_failed(
+			"network reset".into(),
+			Some(sample_bootstrap_progress(BootstrapPhase::Failed, 512, 1024)),
+		);
+		assert!(!state.is_downloading());
+		assert!(matches!(
+			state,
+			BootstrapUiState::Failed {
+				ref error,
+				progress: Some(_)
+			} if error == "network reset"
+		));
+
+		state.on_completed(true);
+		assert!(matches!(state, BootstrapUiState::NeedsSetup));
+
+		state.on_completed(false);
+		assert!(matches!(state, BootstrapUiState::NotNeeded));
+		assert!(state.progress().is_none());
 	}
 }
