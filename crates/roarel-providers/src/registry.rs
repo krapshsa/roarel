@@ -830,7 +830,6 @@ mod tests {
 			raw,
 		};
 
-		// Populate only partial Cohere (1 of 6 files) and partial Kokoro (model without voices).
 		let cohere_dir = cfg.resolve_rel("models/asr/cohere-transcribe-2.0-nano");
 		std::fs::create_dir_all(&cohere_dir).unwrap();
 		std::fs::write(cohere_dir.join("tokenizer.json"), b"{}").unwrap();
@@ -862,7 +861,6 @@ mod tests {
 		assert!(!qwen.installed);
 		assert!(qwen.role.contains("Optional"));
 
-		// Now populate all required Cohere and Kokoro files.
 		for rel in COHERE_REQUIRED_FILES {
 			let p = cohere_dir.join(rel);
 			std::fs::create_dir_all(p.parent().unwrap()).unwrap();

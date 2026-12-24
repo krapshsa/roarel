@@ -1237,16 +1237,33 @@ fn sleep_with_cancel(dur: Duration, cancel: &AtomicBool) -> bool {
 	cancel.load(Ordering::Acquire)
 }
 
+struct FileDownloadRequest<'a> {
+	label: &'a str,
+	dest_path: &'a Path,
+	estimated_bytes: u64,
+	candidate_urls: &'a [String],
+	retry_backoff_base: Duration,
+}
+
+struct StreamTransfer<'a> {
+	start_offset: u64,
+	resumed_from: u64,
+	expected_total: Option<u64>,
+	estimated_bytes: u64,
+	host: &'a str,
+}
+
 fn download_file_with_mirrors(
 	agent: &ureq::Agent,
-	label: &str,
-	dest_path: &Path,
-	estimated_bytes: u64,
-	candidate_urls: &[String],
+	req: &FileDownloadRequest<'_>,
 	cancel: &AtomicBool,
-	retry_backoff_base: Duration,
 	mut on_chunk: impl FnMut(FileProgressSample<'_>),
 ) -> Result<FileDownloadOutcome, AssetDownloadError> {
+	let label = req.label;
+	let dest_path = req.dest_path;
+	let estimated_bytes = req.estimated_bytes;
+	let candidate_urls = req.candidate_urls;
+	let retry_backoff_base = req.retry_backoff_base;
 	if candidate_urls.is_empty() {
 		return Err(AssetDownloadError::DownloadFailed {
 			label: label.to_string(),
@@ -1325,6 +1342,7 @@ fn download_file_with_mirrors(
 					let mut file = OpenOptions::new()
 						.create(true)
 						.write(true)
+						.truncate(false)
 						.open(&part_path)?;
 					file.set_len(start)?;
 					file.seek(SeekFrom::Start(start))?;
@@ -1332,11 +1350,13 @@ fn download_file_with_mirrors(
 					match stream_body_into_file(
 						resp,
 						&mut file,
-						start,
-						start,
-						expected_total,
-						estimated_bytes,
-						&host,
+						&StreamTransfer {
+							start_offset: start,
+							resumed_from: start,
+							expected_total,
+							estimated_bytes,
+							host: &host,
+						},
 						cancel,
 						&mut total_transferred_this_run,
 						&mut on_chunk,
@@ -1385,11 +1405,13 @@ fn download_file_with_mirrors(
 					match stream_body_into_file(
 						resp,
 						&mut file,
-						0,
-						0,
-						expected_total,
-						estimated_bytes,
-						&host,
+						&StreamTransfer {
+							start_offset: 0,
+							resumed_from: 0,
+							expected_total,
+							estimated_bytes,
+							host: &host,
+						},
 						cancel,
 						&mut total_transferred_this_run,
 						&mut on_chunk,
@@ -1493,19 +1515,19 @@ enum StreamResult {
 	Truncated(String),
 }
 
-#[allow(clippy::too_many_arguments)]
 fn stream_body_into_file(
 	resp: ureq::http::Response<ureq::Body>,
 	file: &mut File,
-	start_offset: u64,
-	resumed_from: u64,
-	expected_total: Option<u64>,
-	estimated_bytes: u64,
-	host: &str,
+	transfer: &StreamTransfer<'_>,
 	cancel: &AtomicBool,
 	total_transferred_this_run: &mut u64,
 	on_chunk: &mut impl FnMut(FileProgressSample<'_>),
 ) -> Result<StreamResult, AssetDownloadError> {
+	let start_offset = transfer.start_offset;
+	let resumed_from = transfer.resumed_from;
+	let expected_total = transfer.expected_total;
+	let estimated_bytes = transfer.estimated_bytes;
+	let host = transfer.host;
 	let mut reader = resp.into_body().into_reader();
 	let mut buf = vec![0u8; STREAM_BUF_BYTES];
 	let mut written_total = start_offset;
@@ -1728,6 +1750,21 @@ impl SpeedTracker {
 	}
 }
 
+fn try_extract_cached_archive(
+	archive_path: &Path,
+	extract_dir: &Path,
+	rules: &[ZipFileRule],
+	required_paths: &[PathBuf],
+	label: &str,
+) -> bool {
+	if file_size_if_nonempty(archive_path).is_none() {
+		return false;
+	}
+	let extracted = extract_filtered_zip(archive_path, extract_dir, rules, required_paths, label).is_ok();
+	let _ = fs::remove_file(archive_path);
+	extracted
+}
+
 pub fn download_selected_assets(
 	cfg: &ResolvedConfig,
 	mirror: MirrorPreference,
@@ -1924,12 +1961,14 @@ pub fn download_selected_assets(
 
 					let res = download_file_with_mirrors(
 						&agent,
-						file_spec.label,
-						&dest,
-						file_spec.estimated_bytes,
-						&urls,
+						&FileDownloadRequest {
+							label: file_spec.label,
+							dest_path: &dest,
+							estimated_bytes: file_spec.estimated_bytes,
+							candidate_urls: &urls,
+							retry_backoff_base: Duration::from_millis(600),
+						},
 						&cancel,
-						Duration::from_millis(600),
 						|sample| {
 							overall_downloaded_bytes = overall_downloaded_bytes
 								.saturating_sub(prev_file_done)
@@ -2040,151 +2079,141 @@ pub fn download_selected_assets(
 					.map(|r| cfg.resolve_rel(r))
 					.collect();
 
-				let mut archive_ready = file_size_if_nonempty(&archive_path).is_some();
-				if archive_ready {
-					// If a completed archive was left behind by a prior crashed extraction, validate it first.
-					if extract_filtered_zip(
-						&archive_path,
-						&extract_dir,
-						zip_spec.extract_rules,
-						&required_paths,
-						zip_spec.label,
-					)
-					.is_ok()
-					{
-						let _ = fs::remove_file(&archive_path);
-						completed_files += 1;
-						group_states[g_idx].status = GroupProgressStatus::Completed;
-						continue;
-					} else {
-						let _ = fs::remove_file(&archive_path);
-						archive_ready = false;
-					}
+				if try_extract_cached_archive(
+					&archive_path,
+					&extract_dir,
+					zip_spec.extract_rules,
+					&required_paths,
+					zip_spec.label,
+				) {
+					completed_files += 1;
+					group_states[g_idx].status = GroupProgressStatus::Completed;
+					continue;
 				}
 
-				if !archive_ready {
-					on_progress(BootstrapProgress {
-						phase: BootstrapPhase::ResolvingRelease,
-						overall_downloaded_bytes,
-						overall_total_bytes,
-						current_group_id: Some(spec.id),
-						current_file_label: zip_spec.label.to_string(),
-						current_file_downloaded_bytes: 0,
-						current_file_total_bytes: zip_spec.estimated_bytes,
-						resumed_from_bytes: 0,
-						speed_bytes_per_sec: tracker.ema_bps,
-						eta_seconds: None,
-						active_source_host: String::new(),
-						completed_files,
-						total_files,
-						groups: group_states.clone(),
-						message: format!("Resolving release URL for {}...", zip_spec.label),
-					});
+				on_progress(BootstrapProgress {
+					phase: BootstrapPhase::ResolvingRelease,
+					overall_downloaded_bytes,
+					overall_total_bytes,
+					current_group_id: Some(spec.id),
+					current_file_label: zip_spec.label.to_string(),
+					current_file_downloaded_bytes: 0,
+					current_file_total_bytes: zip_spec.estimated_bytes,
+					resumed_from_bytes: 0,
+					speed_bytes_per_sec: tracker.ema_bps,
+					eta_seconds: None,
+					active_source_host: String::new(),
+					completed_files,
+					total_files,
+					groups: group_states.clone(),
+					message: format!("Resolving release URL for {}...", zip_spec.label),
+				});
 
-					let urls = build_candidate_urls(zip_spec.source, mirror_order);
-					let initial_part =
-						file_size_if_nonempty(&part_path_for(&archive_path)).unwrap_or(0);
-					let mut prev_done = initial_part;
-					let mut prev_total = zip_spec.estimated_bytes.max(initial_part);
+				let urls = build_candidate_urls(zip_spec.source, mirror_order);
+				let initial_part =
+					file_size_if_nonempty(&part_path_for(&archive_path)).unwrap_or(0);
+				let mut prev_done = initial_part;
+				let mut prev_total = zip_spec.estimated_bytes.max(initial_part);
 
-					let res = download_file_with_mirrors(
-						&agent,
-						zip_spec.label,
-						&archive_path,
-						zip_spec.estimated_bytes,
-						&urls,
-						&cancel,
-						Duration::from_millis(600),
-						|sample| {
-							overall_downloaded_bytes = overall_downloaded_bytes
-								.saturating_sub(prev_done)
-								.saturating_add(sample.file_downloaded);
-							overall_total_bytes = overall_total_bytes
-								.saturating_sub(prev_total)
-								.saturating_add(sample.file_total);
-							group_states[g_idx].completed_bytes = sample.file_downloaded;
-							group_states[g_idx].total_bytes = sample.file_total;
-							prev_done = sample.file_downloaded;
-							prev_total = sample.file_total;
+				let res = download_file_with_mirrors(
+					&agent,
+					&FileDownloadRequest {
+						label: zip_spec.label,
+						dest_path: &archive_path,
+						estimated_bytes: zip_spec.estimated_bytes,
+						candidate_urls: &urls,
+						retry_backoff_base: Duration::from_millis(600),
+					},
+					&cancel,
+					|sample| {
+						overall_downloaded_bytes = overall_downloaded_bytes
+							.saturating_sub(prev_done)
+							.saturating_add(sample.file_downloaded);
+						overall_total_bytes = overall_total_bytes
+							.saturating_sub(prev_total)
+							.saturating_add(sample.file_total);
+						group_states[g_idx].completed_bytes = sample.file_downloaded;
+						group_states[g_idx].total_bytes = sample.file_total;
+						prev_done = sample.file_downloaded;
+						prev_total = sample.file_total;
 
-							if tracker.record(sample.delta_bytes, sample.force_emit) {
-								let remaining = overall_total_bytes
-									.saturating_sub(overall_downloaded_bytes);
-								on_progress(BootstrapProgress {
-									phase: BootstrapPhase::Downloading,
-									overall_downloaded_bytes,
-									overall_total_bytes,
-									current_group_id: Some(spec.id),
-									current_file_label: zip_spec.label.to_string(),
-									current_file_downloaded_bytes: sample.file_downloaded,
-									current_file_total_bytes: sample.file_total,
-									resumed_from_bytes: sample.resumed_from,
-									speed_bytes_per_sec: tracker.ema_bps,
-									eta_seconds: tracker.eta_seconds(remaining),
-									active_source_host: sample.host.to_string(),
-									completed_files,
-									total_files,
-									groups: group_states.clone(),
-									message: format!("Downloading {}", zip_spec.label),
-								});
-							}
-						},
-					);
-
-					match res {
-						Ok(FileDownloadOutcome::Completed {
-							bytes_transferred, ..
-						}) => {
-							total_bytes_transferred += bytes_transferred;
-						}
-						Ok(FileDownloadOutcome::Paused { bytes_transferred }) => {
-							total_bytes_transferred += bytes_transferred;
-							group_states[g_idx].status = GroupProgressStatus::Paused;
+						if tracker.record(sample.delta_bytes, sample.force_emit) {
+							let remaining = overall_total_bytes
+								.saturating_sub(overall_downloaded_bytes);
 							on_progress(BootstrapProgress {
-								phase: BootstrapPhase::Paused,
+								phase: BootstrapPhase::Downloading,
 								overall_downloaded_bytes,
 								overall_total_bytes,
 								current_group_id: Some(spec.id),
 								current_file_label: zip_spec.label.to_string(),
-								current_file_downloaded_bytes: prev_done,
-								current_file_total_bytes: prev_total,
-								resumed_from_bytes: initial_part,
+								current_file_downloaded_bytes: sample.file_downloaded,
+								current_file_total_bytes: sample.file_total,
+								resumed_from_bytes: sample.resumed_from,
 								speed_bytes_per_sec: tracker.ema_bps,
-								eta_seconds: None,
-								active_source_host: String::new(),
+								eta_seconds: tracker.eta_seconds(remaining),
+								active_source_host: sample.host.to_string(),
 								completed_files,
 								total_files,
-								groups: group_states,
-								message: "Download paused. Partial archive preserved for resume."
-									.into(),
-							});
-							return Ok(BootstrapOutcome::Paused {
-								completed_files,
-								total_files,
-								total_bytes_transferred,
+								groups: group_states.clone(),
+								message: format!("Downloading {}", zip_spec.label),
 							});
 						}
-						Err(err) => {
-							group_states[g_idx].status = GroupProgressStatus::Failed;
-							on_progress(BootstrapProgress {
-								phase: BootstrapPhase::Failed,
-								overall_downloaded_bytes,
-								overall_total_bytes,
-								current_group_id: Some(spec.id),
-								current_file_label: zip_spec.label.to_string(),
-								current_file_downloaded_bytes: prev_done,
-								current_file_total_bytes: prev_total,
-								resumed_from_bytes: initial_part,
-								speed_bytes_per_sec: tracker.ema_bps,
-								eta_seconds: None,
-								active_source_host: String::new(),
-								completed_files,
-								total_files,
-								groups: group_states,
-								message: err.to_string(),
-							});
-							return Err(err);
-						}
+					},
+				);
+
+				match res {
+					Ok(FileDownloadOutcome::Completed {
+						bytes_transferred, ..
+					}) => {
+						total_bytes_transferred += bytes_transferred;
+					}
+					Ok(FileDownloadOutcome::Paused { bytes_transferred }) => {
+						total_bytes_transferred += bytes_transferred;
+						group_states[g_idx].status = GroupProgressStatus::Paused;
+						on_progress(BootstrapProgress {
+							phase: BootstrapPhase::Paused,
+							overall_downloaded_bytes,
+							overall_total_bytes,
+							current_group_id: Some(spec.id),
+							current_file_label: zip_spec.label.to_string(),
+							current_file_downloaded_bytes: prev_done,
+							current_file_total_bytes: prev_total,
+							resumed_from_bytes: initial_part,
+							speed_bytes_per_sec: tracker.ema_bps,
+							eta_seconds: None,
+							active_source_host: String::new(),
+							completed_files,
+							total_files,
+							groups: group_states,
+							message: "Download paused. Partial archive preserved for resume."
+								.into(),
+						});
+						return Ok(BootstrapOutcome::Paused {
+							completed_files,
+							total_files,
+							total_bytes_transferred,
+						});
+					}
+					Err(err) => {
+						group_states[g_idx].status = GroupProgressStatus::Failed;
+						on_progress(BootstrapProgress {
+							phase: BootstrapPhase::Failed,
+							overall_downloaded_bytes,
+							overall_total_bytes,
+							current_group_id: Some(spec.id),
+							current_file_label: zip_spec.label.to_string(),
+							current_file_downloaded_bytes: prev_done,
+							current_file_total_bytes: prev_total,
+							resumed_from_bytes: initial_part,
+							speed_bytes_per_sec: tracker.ema_bps,
+							eta_seconds: None,
+							active_source_host: String::new(),
+							completed_files,
+							total_files,
+							groups: group_states,
+							message: err.to_string(),
+						});
+						return Err(err);
 					}
 				}
 
@@ -2527,14 +2556,17 @@ mod tests {
 		let mut last_downloaded = 0u64;
 		let mut seen_host = String::new();
 
+		let urls = [server.url("/model.bin")];
 		let outcome = download_file_with_mirrors(
 			&agent,
-			"test-model",
-			&dest,
-			payload.len() as u64,
-			&[server.url("/model.bin")],
+			&FileDownloadRequest {
+				label: "test-model",
+				dest_path: &dest,
+				estimated_bytes: payload.len() as u64,
+				candidate_urls: &urls,
+				retry_backoff_base: Duration::from_millis(10),
+			},
 			&cancel,
-			Duration::from_millis(10),
 			|sample| {
 				observed_updates += 1;
 				last_downloaded = sample.file_downloaded;
@@ -2571,14 +2603,17 @@ mod tests {
 
 		let cancel = AtomicBool::new(false);
 		let mut max_resumed_from = 0u64;
+		let urls = [server.url("/resumed.bin")];
 		let outcome = download_file_with_mirrors(
 			&agent,
-			"resumed-model",
-			&dest,
-			payload.len() as u64,
-			&[server.url("/resumed.bin")],
+			&FileDownloadRequest {
+				label: "resumed-model",
+				dest_path: &dest,
+				estimated_bytes: payload.len() as u64,
+				candidate_urls: &urls,
+				retry_backoff_base: Duration::from_millis(10),
+			},
 			&cancel,
-			Duration::from_millis(10),
 			|sample| {
 				max_resumed_from = max_resumed_from.max(sample.resumed_from);
 			},
@@ -2601,21 +2636,23 @@ mod tests {
 			Some("bytes=75000-")
 		);
 
-		// Verify manual redirect preserves the Range header across 302 hops.
 		let redirect_dest = tmp.path().join("models/test/resumed_redirect.bin");
 		fs::write(part_path_for(&redirect_dest), &payload[..prefix_len]).unwrap();
 		let redirector = LocalHttpServer::start(
 			Vec::new(),
 			ServerMode::RedirectTo(server.url("/resumed.bin")),
 		);
+		let redir_urls = [redirector.url("/redirect")];
 		let redir_out = download_file_with_mirrors(
 			&agent,
-			"resumed-redirect",
-			&redirect_dest,
-			payload.len() as u64,
-			&[redirector.url("/redirect")],
+			&FileDownloadRequest {
+				label: "resumed-redirect",
+				dest_path: &redirect_dest,
+				estimated_bytes: payload.len() as u64,
+				candidate_urls: &redir_urls,
+				retry_backoff_base: Duration::from_millis(10),
+			},
 			&cancel,
-			Duration::from_millis(10),
 			|_| {},
 		)
 		.expect("redirected 206 resume must succeed");
@@ -2642,17 +2679,19 @@ mod tests {
 		let agent = build_download_agent();
 		let cancel = AtomicBool::new(false);
 
-		// Case A: .part already has the exact complete payload -> 416 promotes without re-downloading.
 		let dest_complete = tmp.path().join("complete.bin");
 		fs::write(part_path_for(&dest_complete), &payload).unwrap();
+		let urls = [server.url("/file.bin")];
 		let out_a = download_file_with_mirrors(
 			&agent,
-			"complete",
-			&dest_complete,
-			payload.len() as u64,
-			&[server.url("/file.bin")],
+			&FileDownloadRequest {
+				label: "complete",
+				dest_path: &dest_complete,
+				estimated_bytes: payload.len() as u64,
+				candidate_urls: &urls,
+				retry_backoff_base: Duration::from_millis(10),
+			},
 			&cancel,
-			Duration::from_millis(10),
 			|_| {},
 		)
 		.expect("416 exact-size must promote");
@@ -2667,19 +2706,20 @@ mod tests {
 		assert_eq!(fs::read(&dest_complete).unwrap(), payload);
 		assert!(!part_path_for(&dest_complete).exists());
 
-		// Case B: .part is oversized/corrupt -> 416 truncates and restarts cleanly from 0.
 		let dest_oversized = tmp.path().join("oversized.bin");
 		let mut bloated = payload.clone();
 		bloated.extend_from_slice(&[0xAA; 1024]);
 		fs::write(part_path_for(&dest_oversized), &bloated).unwrap();
 		let out_b = download_file_with_mirrors(
 			&agent,
-			"oversized",
-			&dest_oversized,
-			payload.len() as u64,
-			&[server.url("/file.bin")],
+			&FileDownloadRequest {
+				label: "oversized",
+				dest_path: &dest_oversized,
+				estimated_bytes: payload.len() as u64,
+				candidate_urls: &urls,
+				retry_backoff_base: Duration::from_millis(10),
+			},
 			&cancel,
-			Duration::from_millis(10),
 			|_| {},
 		)
 		.expect("416 oversized must restart from 0");
@@ -2705,14 +2745,17 @@ mod tests {
 		fs::write(part_path_for(&dest), &payload[..20_000]).unwrap();
 		let cancel = AtomicBool::new(false);
 
+		let urls = [server.url("/file.bin")];
 		let out = download_file_with_mirrors(
 			&agent,
-			"fallback-200",
-			&dest,
-			payload.len() as u64,
-			&[server.url("/file.bin")],
+			&FileDownloadRequest {
+				label: "fallback-200",
+				dest_path: &dest,
+				estimated_bytes: payload.len() as u64,
+				candidate_urls: &urls,
+				retry_backoff_base: Duration::from_millis(10),
+			},
 			&cancel,
-			Duration::from_millis(10),
 			|_| {},
 		)
 		.expect("200 OK fallback must succeed");
@@ -2733,8 +2776,6 @@ mod tests {
 	fn mirror_failover_mid_stream_preserves_part_offset() {
 		let tmp = TestTempDir::new("failover");
 		let payload = make_test_payload(150_000);
-		// Mirror 1 sends 30,000 bytes per attempt then drops (after 3 attempts -> 90,000 bytes saved).
-		// Mirror 2 completes the remaining bytes via Range resume!
 		let flaky_mirror =
 			LocalHttpServer::start(payload.clone(), ServerMode::DropAfterBytes(30_000));
 		let healthy_mirror = LocalHttpServer::start(payload.clone(), ServerMode::Normal);
@@ -2742,17 +2783,20 @@ mod tests {
 		let dest = tmp.path().join("failover.bin");
 		let cancel = AtomicBool::new(false);
 
+		let urls = [
+			flaky_mirror.url("/file.bin"),
+			healthy_mirror.url("/file.bin"),
+		];
 		let out = download_file_with_mirrors(
 			&agent,
-			"failover-model",
-			&dest,
-			payload.len() as u64,
-			&[
-				flaky_mirror.url("/file.bin"),
-				healthy_mirror.url("/file.bin"),
-			],
+			&FileDownloadRequest {
+				label: "failover-model",
+				dest_path: &dest,
+				estimated_bytes: payload.len() as u64,
+				candidate_urls: &urls,
+				retry_backoff_base: Duration::from_millis(5),
+			},
 			&cancel,
-			Duration::from_millis(5),
 			|_| {},
 		)
 		.expect("failover to healthy mirror must complete");
@@ -2794,14 +2838,17 @@ mod tests {
 		let cancel = Arc::new(AtomicBool::new(false));
 		let cancel_trigger = Arc::clone(&cancel);
 
+		let urls = [server.url("/pausable.bin")];
 		let first = download_file_with_mirrors(
 			&agent,
-			"pausable",
-			&dest,
-			payload.len() as u64,
-			&[server.url("/pausable.bin")],
+			&FileDownloadRequest {
+				label: "pausable",
+				dest_path: &dest,
+				estimated_bytes: payload.len() as u64,
+				candidate_urls: &urls,
+				retry_backoff_base: Duration::from_millis(10),
+			},
 			&cancel,
-			Duration::from_millis(10),
 			|sample| {
 				if sample.file_downloaded >= 32_768 {
 					cancel_trigger.store(true, Ordering::Release);
@@ -2816,16 +2863,17 @@ mod tests {
 			.expect("paused download must keep .part on disk");
 		assert!(saved_part_len >= 32_768 && saved_part_len < payload.len() as u64);
 
-		// Clear cancel flag and resume cleanly.
 		cancel.store(false, Ordering::Release);
 		let second = download_file_with_mirrors(
 			&agent,
-			"pausable",
-			&dest,
-			payload.len() as u64,
-			&[server.url("/pausable.bin")],
+			&FileDownloadRequest {
+				label: "pausable",
+				dest_path: &dest,
+				estimated_bytes: payload.len() as u64,
+				candidate_urls: &urls,
+				retry_backoff_base: Duration::from_millis(10),
+			},
 			&cancel,
-			Duration::from_millis(10),
 			|_| {},
 		)
 		.expect("resume after pause must complete");
@@ -2901,7 +2949,6 @@ mod tests {
 	fn inspect_bootstrap_inventory_handles_empty_mock_dev_and_partial_files() {
 		let tmp = TestTempDir::new("inventory");
 
-		// 1. Empty offline profile -> needs core setup.
 		let offline_cfg = resolved_config_in(tmp.path(), "offline_rtx4080");
 		let empty_inv = inspect_bootstrap_inventory(&offline_cfg);
 		assert!(!empty_inv.is_mock_profile);
@@ -2913,13 +2960,11 @@ mod tests {
 			.iter()
 			.all(|g| g.state == AssetInstallState::Missing));
 
-		// 2. mock_dev profile -> never needs core setup.
 		let mock_cfg = resolved_config_in(tmp.path(), "mock_dev");
 		let mock_inv = inspect_bootstrap_inventory(&mock_cfg);
 		assert!(mock_inv.is_mock_profile);
 		assert!(!mock_inv.needs_core_setup);
 
-		// 3. Partial .part file and installed single-file group.
 		let swift_dest = offline_cfg.resolve_rel("models/prosody/swiftf0.onnx");
 		fs::create_dir_all(swift_dest.parent().unwrap()).unwrap();
 		fs::write(&swift_dest, vec![1u8; 2048]).unwrap();
