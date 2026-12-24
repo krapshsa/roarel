@@ -11,12 +11,20 @@ An offline Windows desktop English speaking coach built with Rust and GPUI. Prac
 
 ## Usage
 
-Download `roarel-windows-x64.zip` from GitHub Releases and extract it to a writable folder. Fetch the portable runtime binaries and local model weights once, then run `roarel.exe`.
+Download `roarel-windows-x64.zip` from GitHub Releases, extract it to a writable folder, and run `roarel.exe`.
+
+On the first launch of a fresh portable package, Roarel opens the built-in **Setup** screen. It downloads the required runtime binaries and core models (about 9.2 GB) with automatic fast-mirror selection, pause and resume support, and live progress, then loads the engines automatically.
+
+You can toggle optional add-ons during **Setup** or install them later in **Settings**. Optional add-ons include `Qwen3-TTS 1.7B` for expressive GPU speech synthesis and `FFmpeg` for importing non-WAV media warmups.
+
+To pre-fetch assets from the command line instead, run the PowerShell scripts below:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\fetch-runtime.ps1
 powershell -ExecutionPolicy Bypass -File .\scripts\fetch-models.ps1
 ```
+
+Both scripts accept `-Mirror Auto`, `-Mirror FastMirror`, or `-Mirror Official` to select download routing, and `-CheckOnly` to inspect installed and partial files. Pass `-IncludeFfmpeg` to `fetch-runtime.ps1` to install `ffmpeg.exe`, and pass `-IncludeQwenTts` to `fetch-models.ps1` to install `Qwen3-TTS 1.7B`.
 
 All binaries, models, and session data stay next to the executable in a portable layout. Copy the whole folder to back up or move your setup:
 
@@ -24,7 +32,7 @@ All binaries, models, and session data stay next to the executable in a portable
 roarel/
 ├── roarel.exe
 ├── config.toml          # Active profile, learner defaults, and relative paths
-├── runtime/bin/         # Vulkan llama-server, ONNX Runtime, and FFmpeg
+├── runtime/bin/         # Vulkan llama-server, ONNX Runtime, and optional FFmpeg
 ├── models/              # Local GGUF and ONNX weights
 └── data/                # SQLite database (roarel.db) and turn WAV recordings
 ```
