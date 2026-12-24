@@ -1,0 +1,195 @@
+name: Windows packages
+
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag to build and publish (e.g. v0.1.1)
+        type: string
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+
+      - name: Verify release tag matches Cargo workspace version
+        if: ${{ startsWith(inputs.tag, 'v') || startsWith(github.ref, 'refs/tags/v') }}
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          $tag = $env:RELEASE_TAG
+          if ($tag -notmatch '^v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$') {
+            throw "Release tag '$tag' must match vMAJOR.MINOR.PATCH"
+          }
+          $expectedVersion = $Matches[1]
+
+          $cargoTomlLines = Get-Content -Path "Cargo.toml"
+          $inWorkspacePkg = $false
+          $cargoTomlVersion = $null
+          foreach ($line in $cargoTomlLines) {
+            if ($line -match '^\s*\[([^\]]+)\]\s*(?:#.*)?$') {
+              $inWorkspacePkg = ($Matches[1].Trim() -eq 'workspace.package')
+              continue
+            }
+            if ($inWorkspacePkg -and $line -match '^\s*version\s*=\s*"([^"]+)"') {
+              $cargoTomlVersion = $Matches[1]
+              break
+            }
+          }
+          if (-not $cargoTomlVersion) {
+            throw "Could not find [workspace.package] version in Cargo.toml"
+          }
+          if ($cargoTomlVersion -ne $expectedVersion) {
+            throw "Tag '$tag' (version $expectedVersion) does not match Cargo.toml [workspace.package] version '$cargoTomlVersion'"
+          }
+
+          $cargoLockText = Get-Content -Path "Cargo.lock" -Raw
+          $lockMatch = [regex]::Match(
+            $cargoLockText,
+            '(?ms)^\[\[package\]\]\r?\nname = "roarel"\r?\nversion = "([^"]+)"'
+          )
+          if (-not $lockMatch.Success) {
+            throw "Could not find roarel package version in Cargo.lock"
+          }
+          $cargoLockVersion = $lockMatch.Groups[1].Value
+          if ($cargoLockVersion -ne $expectedVersion) {
+            throw "Tag '$tag' (version $expectedVersion) does not match Cargo.lock roarel version '$cargoLockVersion'"
+          }
+
+          Write-Host "Verified release tag $tag matches Cargo.toml and Cargo.lock ($expectedVersion)."
+
+      - name: Check MSVC and configure Windows shader compiler
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          rustc --version
+          cargo --version
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path -LiteralPath $vswhere)) {
+            throw "vswhere.exe not found at $vswhere"
+          }
+          $vsInstall = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsInstall) {
+            throw "Visual Studio C++ x64 build tools installation not found"
+          }
+          $vcvars = Join-Path $vsInstall "VC\Auxiliary\Build\vcvars64.bat"
+          if (-not (Test-Path -LiteralPath $vcvars)) {
+            throw "vcvars64.bat not found at $vcvars"
+          }
+          Write-Host "Found MSVC build tools: $vsInstall"
+
+          $kitRoots = @(
+            (Join-Path ${env:ProgramFiles(x86)} "Windows Kits\10\bin"),
+            (Join-Path $env:ProgramFiles "Windows Kits\10\bin")
+          )
+          $fxcCandidates = @()
+          foreach ($root in $kitRoots) {
+            if (Test-Path -LiteralPath $root) {
+              $fxcCandidates += Get-ChildItem -Path $root -Directory -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
+                Sort-Object { [version]$_.Name } -Descending |
+                ForEach-Object { Join-Path $_.FullName "x64\fxc.exe" } |
+                Where-Object { Test-Path -LiteralPath $_ }
+            }
+          }
+          $fxcPath = $fxcCandidates | Where-Object { $_ } | Select-Object -First 1
+          if (-not $fxcPath) {
+            $cmd = Get-Command fxc.exe -ErrorAction SilentlyContinue
+            if ($cmd) {
+              $fxcPath = $cmd.Source
+            }
+          }
+          if (-not $fxcPath) {
+            throw "Windows SDK x64 fxc.exe not found"
+          }
+
+          $wrapperPath = Join-Path $env:RUNNER_TEMP "gpui-fxc.cmd"
+          $wrapperLines = @(
+            "@echo off"
+            "`"$fxcPath`" %*"
+          )
+          Set-Content -Path $wrapperPath -Value $wrapperLines -Encoding Ascii
+
+          Add-Content -Path $env:GITHUB_ENV -Value "GPUI_FXC_PATH=$wrapperPath"
+          Add-Content -Path $env:GITHUB_PATH -Value (Split-Path -Parent $fxcPath)
+
+          Write-Host "Configured GPUI_FXC_PATH=$wrapperPath -> $fxcPath"
+
+      - name: Build Windows portable package
+        env:
+          ROAREL_GITHUB_REPO: ${{ github.repository }}
+        run: .\scripts\package-portable.ps1 -OutDir dist -ZipName roarel-windows-x64.zip -Locked -OfficialRelease
+
+      - name: Verify Windows portable package
+        run: .\scripts\verify-windows-package.ps1 -ZipPath dist\roarel-windows-x64.zip
+
+      - name: Upload portable package artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: roarel-windows-x64-${{ github.run_number }}-${{ github.run_attempt }}
+          path: dist/roarel-windows-x64.zip
+          if-no-files-found: error
+
+  release:
+    needs: package
+    if: ${{ startsWith(inputs.tag, 'v') || startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download portable package artifact
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: roarel-windows-x64-${{ github.run_number }}-${{ github.run_attempt }}
+          path: dist
+
+      - name: Compute SHA-256 checksum
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum roarel-windows-x64.zip > roarel-windows-x64.zip.sha256
+          cat roarel-windows-x64.zip.sha256
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" \
+              dist/roarel-windows-x64.zip \
+              dist/roarel-windows-x64.zip.sha256 \
+              --clobber
+          else
+            gh release create "${RELEASE_TAG}" \
+              dist/roarel-windows-x64.zip \
+              dist/roarel-windows-x64.zip.sha256 \
+              --title "${RELEASE_TAG}" \
+              --generate-notes \
+              --verify-tag
+          fi

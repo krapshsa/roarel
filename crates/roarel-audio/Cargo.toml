@@ -1,0 +1,16 @@
+[package]
+name = "roarel-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+roarel-domain = { path = "../roarel-domain" }
+cpal.workspace = true
+hound.workspace = true
+sonora-aec3.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

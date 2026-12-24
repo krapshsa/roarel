@@ -1,0 +1,1006 @@
+use crate::config::UiLocale;
+use crate::models::{
+	AnalysisStatus, CoachDiagnosis, MaterialCard, ReviewItem, TrafficLight, TurnId, TurnRecord,
+	TurnRole,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ScenarioId {
+	SmallTalk,
+	Interview,
+	Standup,
+	Debate,
+	Circumlocution,
+}
+
+impl ScenarioId {
+	pub const ALL: [ScenarioId; 5] = [
+		Self::SmallTalk,
+		Self::Interview,
+		Self::Standup,
+		Self::Debate,
+		Self::Circumlocution,
+	];
+
+	pub fn slug(self) -> &'static str {
+		match self {
+			Self::SmallTalk => "small_talk",
+			Self::Interview => "interview",
+			Self::Standup => "standup",
+			Self::Debate => "debate",
+			Self::Circumlocution => "circumlocution",
+		}
+	}
+
+	pub fn english_prompt_desc(self) -> &'static str {
+		match self {
+			Self::SmallTalk => "Daily conversation and workplace small talk",
+			Self::Interview => "Job interview and behavioral storytelling",
+			Self::Standup => "Daily engineering standup and concise status updates",
+			Self::Debate => "Structured opinion sharing and respectful debate",
+			Self::Circumlocution => "Zero-L1 circumlocution and paraphrasing game (describe ideas without naming the exact word so the partner guesses it)",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LocalizedText {
+	pub zh_tw: &'static str,
+	pub zh_cn: &'static str,
+	pub en: &'static str,
+}
+
+impl LocalizedText {
+	pub fn get(self, locale: UiLocale) -> &'static str {
+		match locale {
+			UiLocale::ZhTw => self.zh_tw,
+			UiLocale::ZhCn => self.zh_cn,
+			UiLocale::En => self.en,
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WorkedExample {
+	pub phrase: &'static str,
+	pub example_sentence: &'static str,
+	pub meaning: LocalizedText,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ScenarioMissionSpec {
+	pub id: ScenarioId,
+	pub title: LocalizedText,
+	pub subtitle: LocalizedText,
+	pub mission_goal: LocalizedText,
+	pub starter_question: &'static str,
+	pub examples: &'static [WorkedExample],
+}
+
+const SMALL_TALK_EXAMPLES: &[WorkedExample] = &[
+	WorkedExample {
+		phrase: "wind down",
+		example_sentence: "I usually grab tea and wind down with a podcast after work.",
+		meaning: LocalizedText {
+			zh_tw: "下班後慢慢放鬆、沉澱心情",
+			zh_cn: "下班后慢慢放松、放空心情",
+			en: "relax gradually after a busy period",
+		},
+	},
+	WorkedExample {
+		phrase: "catch up on",
+		example_sentence: "I spent Saturday morning catching up on sleep and reading.",
+		meaning: LocalizedText {
+			zh_tw: "補回之前沒時間做的事（如補眠、追進度）",
+			zh_cn: "补回之前没时间做的事（如补觉、追进度）",
+			en: "do something you fell behind on",
+		},
+	},
+	WorkedExample {
+		phrase: "cut down on",
+		example_sentence: "I'm trying to cut down on late-night screen time this month.",
+		meaning: LocalizedText {
+			zh_tw: "減少攝取或使用某樣東西",
+			zh_cn: "减少摄入或使用某样东西",
+			en: "reduce how much of something you consume or do",
+		},
+	},
+];
+
+const INTERVIEW_EXAMPLES: &[WorkedExample] = &[
+	WorkedExample {
+		phrase: "take ownership of",
+		example_sentence: "I stepped up to take ownership of the migration timeline.",
+		meaning: LocalizedText {
+			zh_tw: "主動扛起責任並主導推進",
+			zh_cn: "主动扛起责任并主导推进",
+			en: "take full responsibility for driving something to completion",
+		},
+	},
+	WorkedExample {
+		phrase: "narrow down",
+		example_sentence: "We narrowed down the root cause to a caching race condition.",
+		meaning: LocalizedText {
+			zh_tw: "逐步縮小範圍以鎖定關鍵原因",
+			zh_cn: "逐步缩小范围以锁定关键原因",
+			en: "reduce options or causes to the most likely one",
+		},
+	},
+	WorkedExample {
+		phrase: "pay off",
+		example_sentence: "Investing a week in automated tests really paid off before launch.",
+		meaning: LocalizedText {
+			zh_tw: "先前的投入帶來回報、見效",
+			zh_cn: "先前的投入带来回报、见效",
+			en: "produce a worthwhile result after sustained effort",
+		},
+	},
+];
+
+const STANDUP_EXAMPLES: &[WorkedExample] = &[
+	WorkedExample {
+		phrase: "on track to",
+		example_sentence: "We're on track to ship the beta build by Thursday afternoon.",
+		meaning: LocalizedText {
+			zh_tw: "按進度推進、預計能準時達成",
+			zh_cn: "按进度推进、预计能按时达成",
+			en: "making steady progress toward a planned deadline",
+		},
+	},
+	WorkedExample {
+		phrase: "run into",
+		example_sentence: "I ran into a flaky integration test on the auth endpoint.",
+		meaning: LocalizedText {
+			zh_tw: "意外遇到問題或卡關狀況",
+			zh_cn: "意外遇到问题或阻塞情况",
+			en: "unexpectedly encounter a problem or blocker",
+		},
+	},
+	WorkedExample {
+		phrase: "circle back",
+		example_sentence: "Let's circle back after standup to align on the API schema.",
+		meaning: LocalizedText {
+			zh_tw: "稍後再回頭討論並確認細節",
+			zh_cn: "稍后再回头讨论并确认细节",
+			en: "return to a topic later to finalize details",
+		},
+	},
+];
+
+const DEBATE_EXAMPLES: &[WorkedExample] = &[
+	WorkedExample {
+		phrase: "fair point",
+		example_sentence: "That's a fair point, though async writing also helps quieter teammates.",
+		meaning: LocalizedText {
+			zh_tw: "這個觀點有道理（禮貌認同後再轉折）",
+			zh_cn: "这个观点有道理（礼貌认同后再转折）",
+			en: "a valid argument worth acknowledging before countering",
+		},
+	},
+	WorkedExample {
+		phrase: "at the expense of",
+		example_sentence: "Moving too fast shouldn't come at the expense of maintainability.",
+		meaning: LocalizedText {
+			zh_tw: "以犧牲某件事為代價",
+			zh_cn: "以牺牲某件事为代价",
+			en: "causing harm to one thing while pursuing another",
+		},
+	},
+	WorkedExample {
+		phrase: "strike a balance",
+		example_sentence: "The real challenge is striking a balance between autonomy and alignment.",
+		meaning: LocalizedText {
+			zh_tw: "在兩者之間取得平衡",
+			zh_cn: "在两者之间取得平衡",
+			en: "find a sensible middle ground between competing goals",
+		},
+	},
+];
+
+const SMALL_TALK_SPEC: ScenarioMissionSpec = ScenarioMissionSpec {
+	id: ScenarioId::SmallTalk,
+	title: LocalizedText {
+		zh_tw: "日常寒暄",
+		zh_cn: "日常寒暄",
+		en: "Workplace Small Talk",
+	},
+	subtitle: LocalizedText {
+		zh_tw: "咖啡茶水間、週末近況與輕鬆破冰",
+		zh_cn: "茶水间闲聊、周末近况与轻松破冰",
+		en: "Coffee chats, weekend plans, and natural icebreakers",
+	},
+	mission_goal: LocalizedText {
+		zh_tw: "自然接話並主動追問，練習用道地片語聊近況",
+		zh_cn: "自然接话并主动追问，练习用地道表达聊近况",
+		en: "Keep the conversation flowing with follow-up questions and everyday idioms",
+	},
+	starter_question: "Hey! How did your week go? Did you manage to unwind at all over the weekend?",
+	examples: SMALL_TALK_EXAMPLES,
+};
+
+const INTERVIEW_SPEC: ScenarioMissionSpec = ScenarioMissionSpec {
+	id: ScenarioId::Interview,
+	title: LocalizedText {
+		zh_tw: "行為面試",
+		zh_cn: "行为面试",
+		en: "Job Interview",
+	},
+	subtitle: LocalizedText {
+		zh_tw: "STAR 故事框架、權衡取捨與量化成果",
+		zh_cn: "STAR 故事框架、权衡取舍与量化成果",
+		en: "STAR storytelling, trade-offs, and measurable impact",
+	},
+	mission_goal: LocalizedText {
+		zh_tw: "用結構化敘述交代背景、關鍵行動與具體影響",
+		zh_cn: "用结构化叙述交代背景、关键行动与具体影响",
+		en: "Tell clear, structured stories highlighting your actions and measurable outcomes",
+	},
+	starter_question: "Tell me about a challenging project where priorities shifted unexpectedly. How did you handle it?",
+	examples: INTERVIEW_EXAMPLES,
+};
+
+const STANDUP_SPEC: ScenarioMissionSpec = ScenarioMissionSpec {
+	id: ScenarioId::Standup,
+	title: LocalizedText {
+		zh_tw: "每日站會",
+		zh_cn: "每日站会",
+		en: "Daily Standup",
+	},
+	subtitle: LocalizedText {
+		zh_tw: "精準同步進度、阻塞點與下一步協作",
+		zh_cn: "精准同步进度、阻塞点与下一步协作",
+		en: "Crisp progress updates, blockers, and team handoffs",
+	},
+	mission_goal: LocalizedText {
+		zh_tw: "簡潔回報已完成事項、卡關原因與今日目標",
+		zh_cn: "简洁汇报已完成事项、阻塞原因与今日目标",
+		en: "Deliver concise updates covering progress, blockers, and next steps",
+	},
+	starter_question: "Morning! What's your quick update from yesterday, and is anything blocking your work today?",
+	examples: STANDUP_EXAMPLES,
+};
+
+const DEBATE_SPEC: ScenarioMissionSpec = ScenarioMissionSpec {
+	id: ScenarioId::Debate,
+	title: LocalizedText {
+		zh_tw: "觀點思辨",
+		zh_cn: "观点思辨",
+		en: "Structured Debate",
+	},
+	subtitle: LocalizedText {
+		zh_tw: "表達立場、禮貌反駁與權衡利弊",
+		zh_cn: "表达立场、礼貌反驳与权衡利弊",
+		en: "State a position, weigh trade-offs, and disagree diplomatically",
+	},
+	mission_goal: LocalizedText {
+		zh_tw: "先肯定對方論點再提出反例，有條理地深化立場",
+		zh_cn: "先肯定对方论点再提出反例，有条理地深化立场",
+		en: "Acknowledge the other view, introduce trade-offs, and defend your stance clearly",
+	},
+	starter_question: "Do you think remote-first teams innovate as effectively as teams working in the same office?",
+	examples: DEBATE_EXAMPLES,
+};
+
+const CIRCUMLOCUTION_EXAMPLES: &[WorkedExample] = &[
+	WorkedExample {
+		phrase: "it's basically",
+		example_sentence: "It's basically a small device you put in your ears to block out noise on a flight.",
+		meaning: LocalizedText {
+			zh_tw: "簡單來說它就是…（卡詞時最萬用的迂迴起手式）",
+			zh_cn: "简单来说它就是…（卡词时最万能的迂回起手式）",
+			en: "a versatile starter to paraphrase an idea when the exact word slips your mind",
+		},
+	},
+	WorkedExample {
+		phrase: "the kind of thing that",
+		example_sentence: "It's the kind of thing that saves you ten minutes every single morning.",
+		meaning: LocalizedText {
+			zh_tw: "那種用來…的東西（用功能描述替代專有名詞）",
+			zh_cn: "那种用来…的东西（用功能描述替代专有名词）",
+			en: "describe an object or concept by its everyday function instead of its exact name",
+		},
+	},
+	WorkedExample {
+		phrase: "what I mean is",
+		example_sentence: "What I mean is, you don't need the exact term if you explain how it feels.",
+		meaning: LocalizedText {
+			zh_tw: "我的意思是…（重新換句話說、維持全英語思考流）",
+			zh_cn: "我的意思是…（重新换句话说、维持全英语思考流）",
+			en: "rephrase smoothly in English instead of pausing to translate from Chinese",
+		},
+	},
+];
+
+const CIRCUMLOCUTION_SPEC: ScenarioMissionSpec = ScenarioMissionSpec {
+	id: ScenarioId::Circumlocution,
+	title: LocalizedText {
+		zh_tw: "英語迂迴（卡詞救星）",
+		zh_cn: "英语迂回（卡词救星）",
+		en: "Zero-L1 Circumlocution",
+	},
+	subtitle: LocalizedText {
+		zh_tw: "不查字典、用英文換句話說讓對方秒懂",
+		zh_cn: "不查词典、用英文换句话说让对方秒懂",
+		en: "Explain around missing words in pure English without freezing",
+	},
+	mission_goal: LocalizedText {
+		zh_tw: "忘詞時絕不切回中文，用功能、比喻與換句話說持續輸出",
+		zh_cn: "忘词时绝不切回中文，用功能、比喻与换句话说持续输出",
+		en: "Stay in monolingual mode by describing function, context, and analogies instead of stopping",
+	},
+	starter_question: "Let's practice circumlocution! Describe an everyday object, food, or tech tool without saying its name, and I'll try to guess it!",
+	examples: CIRCUMLOCUTION_EXAMPLES,
+};
+
+pub fn scenario_spec(id: ScenarioId) -> &'static ScenarioMissionSpec {
+	match id {
+		ScenarioId::SmallTalk => &SMALL_TALK_SPEC,
+		ScenarioId::Interview => &INTERVIEW_SPEC,
+		ScenarioId::Standup => &STANDUP_SPEC,
+		ScenarioId::Debate => &DEBATE_SPEC,
+		ScenarioId::Circumlocution => &CIRCUMLOCUTION_SPEC,
+	}
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetPhrase {
+	pub phrase: String,
+	pub example_sentence: String,
+	pub hint: String,
+	pub is_fsrs_review: bool,
+	pub hit_turn_ids: Vec<TurnId>,
+}
+
+impl TargetPhrase {
+	pub fn is_used(&self) -> bool {
+		!self.hit_turn_ids.is_empty()
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TurnLearningStage {
+	#[default]
+	Analyzing,
+	NeedsUptake,
+	Drilled,
+	Mastered,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LearningStageEvent {
+	DiagnosisCompleted,
+	ListenedNative,
+	RetryDrillFinished,
+	RatedFsrs,
+	MarkedUnderstood,
+}
+
+pub fn advance_stage(current: TurnLearningStage, event: LearningStageEvent) -> TurnLearningStage {
+	match (current, event) {
+		(TurnLearningStage::Mastered, _) => TurnLearningStage::Mastered,
+		(TurnLearningStage::Analyzing, LearningStageEvent::DiagnosisCompleted) => {
+			TurnLearningStage::NeedsUptake
+		}
+		(TurnLearningStage::Analyzing, _) => TurnLearningStage::Analyzing,
+		(
+			TurnLearningStage::NeedsUptake,
+			LearningStageEvent::ListenedNative | LearningStageEvent::RetryDrillFinished,
+		) => TurnLearningStage::Drilled,
+		(
+			TurnLearningStage::NeedsUptake | TurnLearningStage::Drilled,
+			LearningStageEvent::RatedFsrs | LearningStageEvent::MarkedUnderstood,
+		) => TurnLearningStage::Mastered,
+		(TurnLearningStage::NeedsUptake, LearningStageEvent::DiagnosisCompleted) => {
+			TurnLearningStage::NeedsUptake
+		}
+		(
+			TurnLearningStage::Drilled,
+			LearningStageEvent::DiagnosisCompleted
+			| LearningStageEvent::ListenedNative
+			| LearningStageEvent::RetryDrillFinished,
+		) => TurnLearningStage::Drilled,
+	}
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionMission {
+	pub scenario_id: Option<ScenarioId>,
+	pub custom_title: Option<String>,
+	pub starter_question: String,
+	pub target_turns: u8,
+	pub extra_turns_added: u8,
+	pub targets: Vec<TargetPhrase>,
+}
+
+impl SessionMission {
+	pub fn for_scenario(
+		id: ScenarioId,
+		locale: UiLocale,
+		target_turns: u8,
+		due_reviews: &[ReviewItem],
+	) -> Self {
+		let spec = scenario_spec(id);
+		let mut seen = HashSet::new();
+		let mut targets = Vec::with_capacity(spec.examples.len() + 2);
+
+		for ex in spec.examples {
+			seen.insert(ex.phrase.to_ascii_lowercase());
+			targets.push(TargetPhrase {
+				phrase: ex.phrase.to_string(),
+				example_sentence: ex.example_sentence.to_string(),
+				hint: ex.meaning.get(locale).to_string(),
+				is_fsrs_review: false,
+				hit_turn_ids: Vec::new(),
+			});
+		}
+
+		let mut added_reviews = 0usize;
+		for item in due_reviews {
+			if added_reviews >= 2 {
+				break;
+			}
+			let Some(raw_phrase) = item
+				.key
+				.strip_prefix("collocation:")
+				.or_else(|| item.key.strip_prefix("word:"))
+			else {
+				continue;
+			};
+			let phrase = raw_phrase.trim();
+			if phrase.is_empty() || !seen.insert(phrase.to_ascii_lowercase()) {
+				continue;
+			}
+			targets.push(TargetPhrase {
+				phrase: phrase.to_string(),
+				example_sentence: item.examples.first().cloned().unwrap_or_default(),
+				hint: item.prompt_hint.clone(),
+				is_fsrs_review: true,
+				hit_turn_ids: Vec::new(),
+			});
+			added_reviews += 1;
+		}
+
+		Self {
+			scenario_id: Some(id),
+			custom_title: None,
+			starter_question: spec.starter_question.to_string(),
+			target_turns: target_turns.max(1),
+			extra_turns_added: 0,
+			targets,
+		}
+	}
+
+	pub fn for_warmup(card: &MaterialCard, target_turns: u8) -> Self {
+		let mut seen = HashSet::new();
+		let mut targets = Vec::new();
+		for col in &card.collocations {
+			let phrase = col.trim();
+			if phrase.is_empty() || !seen.insert(phrase.to_ascii_lowercase()) {
+				continue;
+			}
+			targets.push(TargetPhrase {
+				phrase: phrase.to_string(),
+				example_sentence: String::new(),
+				hint: String::new(),
+				is_fsrs_review: false,
+				hit_turn_ids: Vec::new(),
+			});
+		}
+
+		Self {
+			scenario_id: None,
+			custom_title: Some(card.title.clone()),
+			starter_question: card.discussion_prompt.clone(),
+			target_turns: target_turns.max(1),
+			extra_turns_added: 0,
+			targets,
+		}
+	}
+
+	pub fn effective_target_turns(&self) -> u8 {
+		self.target_turns.saturating_add(self.extra_turns_added)
+	}
+
+	pub fn extend_turns(&mut self, extra: u8) {
+		self.extra_turns_added = self.extra_turns_added.saturating_add(extra);
+	}
+
+	pub fn used_target_count(&self) -> usize {
+		self.targets.iter().filter(|t| t.is_used()).count()
+	}
+
+	pub fn relocalize_hints(&mut self, locale: UiLocale) {
+		let Some(id) = self.scenario_id else {
+			return;
+		};
+		let spec = scenario_spec(id);
+		for target in &mut self.targets {
+			if target.is_fsrs_review {
+				continue;
+			}
+			if let Some(ex) = spec
+				.examples
+				.iter()
+				.find(|ex| ex.phrase.eq_ignore_ascii_case(&target.phrase))
+			{
+				target.hint = ex.meaning.get(locale).to_string();
+			}
+		}
+	}
+
+	pub fn record_utterance(&mut self, turn_id: TurnId, text: &str) -> Vec<String> {
+		let text_tokens = normalize_tokens(text);
+		if text_tokens.is_empty() {
+			return Vec::new();
+		}
+
+		let mut newly_activated = Vec::new();
+		for target in &mut self.targets {
+			if target.hit_turn_ids.contains(&turn_id) {
+				continue;
+			}
+			if phrase_matches_tokens(&target.phrase, &text_tokens) {
+				let was_used = target.is_used();
+				target.hit_turn_ids.push(turn_id);
+				if !was_used {
+					newly_activated.push(target.phrase.clone());
+				}
+			}
+		}
+		newly_activated
+	}
+}
+
+fn normalize_tokens(s: &str) -> Vec<String> {
+	s.split(|c: char| !c.is_alphanumeric())
+		.filter(|tok| !tok.is_empty())
+		.map(|tok| tok.to_ascii_lowercase())
+		.collect()
+}
+
+fn is_article(tok: &str) -> bool {
+	matches!(tok, "a" | "an" | "the")
+}
+
+fn is_particle_or_prep(tok: &str) -> bool {
+	matches!(
+		tok,
+		"in" | "on" | "at" | "to" | "of" | "up" | "by" | "for" | "off" | "out" | "into" | "with"
+			| "from" | "over" | "down"
+	)
+}
+
+fn token_matches_inflected(phrase_tok: &str, text_tok: &str) -> bool {
+	if phrase_tok == text_tok {
+		return true;
+	}
+	if is_particle_or_prep(phrase_tok) {
+		return false;
+	}
+	let irregular_match = matches!(
+		(phrase_tok, text_tok),
+		("run", "ran")
+			| ("pay", "paid")
+			| ("take", "took" | "taken")
+			| ("catch", "caught")
+			| ("strike", "struck")
+			| ("wind", "wound")
+	);
+	if irregular_match {
+		return true;
+	}
+	if phrase_tok.len() >= 4 {
+		let stem = phrase_tok.strip_suffix('e').unwrap_or(phrase_tok);
+		text_tok.starts_with(&phrase_tok[..4])
+			|| (stem.len() >= 3 && text_tok.starts_with(stem))
+	} else if phrase_tok.len() == 3 {
+		text_tok.starts_with(phrase_tok) && text_tok.len() > 3
+	} else {
+		false
+	}
+}
+
+fn phrase_matches_tokens(phrase: &str, text_tokens: &[String]) -> bool {
+	let phrase_tokens = normalize_tokens(phrase);
+	if phrase_tokens.is_empty() {
+		return false;
+	}
+	if text_tokens.len() >= phrase_tokens.len()
+		&& text_tokens
+			.windows(phrase_tokens.len())
+			.any(|w| w == phrase_tokens.as_slice())
+	{
+		return true;
+	}
+
+	let required: Vec<&str> = phrase_tokens
+		.iter()
+		.map(String::as_str)
+		.filter(|tok| !is_article(tok))
+		.collect();
+	if required.is_empty() {
+		return false;
+	}
+	required
+		.iter()
+		.all(|pt| text_tokens.iter().any(|tt| token_matches_inflected(pt, tt)))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TakeawayUpgrade {
+	pub turn_id: TurnId,
+	pub original: String,
+	pub upgraded: String,
+	pub explanation: String,
+	pub retry_delta_pct: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionLearningSummary {
+	pub user_turns: usize,
+	pub target_turns: u8,
+	pub mission_completed: bool,
+	pub targets_used: usize,
+	pub targets_total: usize,
+	pub uptake_completed: usize,
+	pub total_diagnosed_turns: usize,
+	pub avg_pronunciation_pct: Option<f32>,
+	pub best_retry_gain_pct: Option<f32>,
+	pub upgrades: Vec<TakeawayUpgrade>,
+	pub saved_collocations: Vec<String>,
+	pub weak_words: Vec<String>,
+}
+
+pub fn build_session_summary(
+	mission: &SessionMission,
+	turns: &[TurnRecord],
+	cards: &[&CoachDiagnosis],
+	stages: &HashMap<TurnId, TurnLearningStage>,
+	retry_gains: &HashMap<TurnId, f32>,
+) -> SessionLearningSummary {
+	let user_turns = turns.iter().filter(|t| t.role == TurnRole::User).count();
+	let target_turns = mission.effective_target_turns();
+	let mission_completed = user_turns >= target_turns as usize;
+	let targets_used = mission.used_target_count();
+	let targets_total = mission.targets.len();
+
+	let mut total_diagnosed_turns = 0usize;
+	let mut uptake_completed = 0usize;
+	let mut pron_sum = 0.0_f64;
+	let mut pron_count = 0usize;
+	let mut upgrades = Vec::new();
+	let mut saved_collocations = Vec::new();
+	let mut seen_collocations = HashSet::new();
+	let mut weak_words = Vec::new();
+	let mut seen_weak_words = HashSet::new();
+
+	for card in cards {
+		for w in &card.words {
+			pron_sum += (w.pronunciation_score * 100.0) as f64;
+			pron_count += 1;
+			if w.pronunciation_score < 0.72 || w.traffic_light == TrafficLight::Red {
+				let clean = w
+					.word
+					.trim_matches(|c: char| !c.is_alphanumeric())
+					.to_ascii_lowercase();
+				if !clean.is_empty() && seen_weak_words.insert(clean.clone()) {
+					weak_words.push(clean);
+				}
+			}
+		}
+
+		if card.status != AnalysisStatus::Completed {
+			continue;
+		}
+		total_diagnosed_turns += 1;
+		if matches!(
+			stages.get(&card.turn_id),
+			Some(TurnLearningStage::Drilled | TurnLearningStage::Mastered)
+		) {
+			uptake_completed += 1;
+		}
+
+		let original = if card.grammar_original.trim().is_empty() {
+			card.verbatim_text.trim()
+		} else {
+			card.grammar_original.trim()
+		};
+		let upgraded = pick_upgrade_text(original, card);
+		if let Some(upgraded) = upgraded {
+			let explanation = if !card.grammar_explanation_zh.trim().is_empty() {
+				card.grammar_explanation_zh.trim().to_string()
+			} else {
+				card.chinglish_note_zh.trim().to_string()
+			};
+			upgrades.push(TakeawayUpgrade {
+				turn_id: card.turn_id,
+				original: original.to_string(),
+				upgraded,
+				explanation,
+				retry_delta_pct: retry_gains.get(&card.turn_id).copied(),
+			});
+		}
+
+		for col in &card.collocations_to_save {
+			let trimmed = col.trim();
+			if !trimmed.is_empty() && seen_collocations.insert(trimmed.to_ascii_lowercase()) {
+				saved_collocations.push(trimmed.to_string());
+			}
+		}
+	}
+
+	let avg_pronunciation_pct = if pron_count > 0 {
+		Some((pron_sum / pron_count as f64) as f32)
+	} else {
+		None
+	};
+
+	let best_retry_gain_pct = retry_gains
+		.values()
+		.copied()
+		.filter(|v| v.is_finite())
+		.max_by(f32::total_cmp);
+
+	SessionLearningSummary {
+		user_turns,
+		target_turns,
+		mission_completed,
+		targets_used,
+		targets_total,
+		uptake_completed,
+		total_diagnosed_turns,
+		avg_pronunciation_pct,
+		best_retry_gain_pct,
+		upgrades,
+		saved_collocations,
+		weak_words,
+	}
+}
+
+fn pick_upgrade_text(original: &str, card: &CoachDiagnosis) -> Option<String> {
+	for candidate in [
+		card.grammar_corrected.trim(),
+		card.native_casual.trim(),
+		card.native_workplace.trim(),
+	] {
+		if !candidate.is_empty() && !candidate.eq_ignore_ascii_case(original) {
+			return Some(candidate.to_string());
+		}
+	}
+	None
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::models::{FsrsState, Millis, ReviewItemId, ReviewItemKind, SessionId, WordTiming};
+
+	fn sample_review(key: &str, hint: &str, example: &str) -> ReviewItem {
+		ReviewItem {
+			id: ReviewItemId::new_v7(),
+			session_id: None,
+			kind: ReviewItemKind::Collocation,
+			key: key.to_string(),
+			prompt_hint: hint.to_string(),
+			examples: vec![example.to_string()],
+			focus_words: Vec::new(),
+			stability: 1.0,
+			difficulty: 5.0,
+			reps: 1,
+			lapses: 0,
+			state: FsrsState::Review,
+			due_at_ms: 0,
+			last_reviewed_at_ms: None,
+		}
+	}
+
+	#[test]
+	fn record_utterance_handles_exact_case_inflected_and_dedupes() {
+		let reviews = vec![
+			sample_review("collocation:work remotely", "遠距辦公", "I work remotely twice a week."),
+			sample_review("word:maintainability", "Pronounce maintainability clearly", ""),
+			sample_review("grammar:skip me", "ignored grammar key", ""),
+			sample_review("collocation:third ignored", "capped at two", ""),
+		];
+		let mut mission = SessionMission::for_scenario(ScenarioId::SmallTalk, UiLocale::ZhTw, 5, &reviews);
+		assert_eq!(mission.targets.len(), 5);
+		assert_eq!(mission.targets.iter().filter(|t| t.is_fsrs_review).count(), 2);
+
+		let t1 = TurnId::new_v7();
+		let hits1 = mission.record_utterance(t1, "I've been CUTTING down on caffeine lately!");
+		assert_eq!(hits1, vec!["cut down on".to_string()]);
+		assert_eq!(mission.used_target_count(), 1);
+
+		let dup = mission.record_utterance(t1, "Still cutting down on caffeine.");
+		assert!(dup.is_empty());
+		let cut_target = mission
+			.targets
+			.iter()
+			.find(|t| t.phrase == "cut down on")
+			.unwrap();
+		assert_eq!(cut_target.hit_turn_ids, vec![t1]);
+
+		let t2 = TurnId::new_v7();
+		let hits2 = mission.record_utterance(t2, "I like to wind down and also work remotely.");
+		assert_eq!(
+			hits2,
+			vec!["wind down".to_string(), "work remotely".to_string()]
+		);
+		assert_eq!(mission.used_target_count(), 3);
+
+		let t3 = TurnId::new_v7();
+		let no_false_pos = mission.record_utterance(t3, "I cut the paper yesterday.");
+		assert!(no_false_pos.is_empty());
+	}
+
+	#[test]
+	fn advance_stage_is_monotonic_state_machine() {
+		let s0 = TurnLearningStage::default();
+		assert_eq!(s0, TurnLearningStage::Analyzing);
+
+		assert_eq!(
+			advance_stage(s0, LearningStageEvent::ListenedNative),
+			TurnLearningStage::Analyzing
+		);
+		let s1 = advance_stage(s0, LearningStageEvent::DiagnosisCompleted);
+		assert_eq!(s1, TurnLearningStage::NeedsUptake);
+
+		let s2 = advance_stage(s1, LearningStageEvent::ListenedNative);
+		assert_eq!(s2, TurnLearningStage::Drilled);
+		assert_eq!(
+			advance_stage(s2, LearningStageEvent::DiagnosisCompleted),
+			TurnLearningStage::Drilled
+		);
+
+		let s3 = advance_stage(s2, LearningStageEvent::RatedFsrs);
+		assert_eq!(s3, TurnLearningStage::Mastered);
+		assert_eq!(
+			advance_stage(s3, LearningStageEvent::ListenedNative),
+			TurnLearningStage::Mastered
+		);
+		assert_eq!(
+			advance_stage(s1, LearningStageEvent::MarkedUnderstood),
+			TurnLearningStage::Mastered
+		);
+	}
+
+	#[test]
+	fn relocalize_hints_updates_scenario_hints_without_losing_hits() {
+		let reviews = vec![sample_review("collocation:keep in touch", "custom fsrs hint", "")];
+		let mut mission = SessionMission::for_scenario(ScenarioId::Debate, UiLocale::ZhTw, 5, &reviews);
+		let t1 = TurnId::new_v7();
+		mission.record_utterance(t1, "That's a fair point, we need to strike a balance.");
+		assert_eq!(mission.used_target_count(), 2);
+
+		mission.relocalize_hints(UiLocale::En);
+		let fair = mission.targets.iter().find(|t| t.phrase == "fair point").unwrap();
+		assert_eq!(fair.hit_turn_ids, vec![t1]);
+		assert_eq!(
+			fair.hint,
+			scenario_spec(ScenarioId::Debate).examples[0].meaning.get(UiLocale::En)
+		);
+		let fsrs = mission
+			.targets
+			.iter()
+			.find(|t| t.phrase == "keep in touch")
+			.unwrap();
+		assert_eq!(fsrs.hint, "custom fsrs hint");
+	}
+
+	#[test]
+	fn build_session_summary_aggregates_progress_pronunciation_and_takeaways() {
+		let mut mission = SessionMission::for_scenario(ScenarioId::Standup, UiLocale::En, 2, &[]);
+		let sid = SessionId::new_v7();
+		let t1 = TurnId::new_v7();
+		let t2 = TurnId::new_v7();
+		let a1 = TurnId::new_v7();
+		mission.record_utterance(t1, "We are on track to finish today.");
+		mission.record_utterance(t2, "I ran into a timeout bug.");
+
+		let turns = vec![
+			TurnRecord {
+				turn_id: t1,
+				session_id: sid,
+				seq: 1,
+				role: TurnRole::User,
+				fast_transcript: "We are on track to finish today.".into(),
+				audio_rel_path: None,
+				duration_ms: Millis(2000),
+				created_at_epoch_ms: 1000,
+			},
+			TurnRecord {
+				turn_id: a1,
+				session_id: sid,
+				seq: 2,
+				role: TurnRole::Assistant,
+				fast_transcript: "Great, any blockers?".into(),
+				audio_rel_path: None,
+				duration_ms: Millis(1200),
+				created_at_epoch_ms: 2000,
+			},
+			TurnRecord {
+				turn_id: t2,
+				session_id: sid,
+				seq: 3,
+				role: TurnRole::User,
+				fast_transcript: "I ran into a timeout bug.".into(),
+				audio_rel_path: None,
+				duration_ms: Millis(2100),
+				created_at_epoch_ms: 3000,
+			},
+		];
+
+		let mut card1 = CoachDiagnosis::pending(t1, "We are on track to finish today.".into());
+		card1.status = AnalysisStatus::Completed;
+		card1.grammar_corrected = "We're on track to finish today.".into();
+		card1.grammar_explanation_zh = "口語縮寫更自然。".into();
+		card1.collocations_to_save = vec!["on track to".into(), "ship on time".into()];
+		card1.words = vec![
+			WordTiming {
+				word: "track".into(),
+				start_ms: Millis(0),
+				end_ms: Millis(300),
+				pronunciation_score: 0.90,
+				traffic_light: TrafficLight::Green,
+				phonemes: Vec::new(),
+			},
+			WordTiming {
+				word: "finish,".into(),
+				start_ms: Millis(300),
+				end_ms: Millis(600),
+				pronunciation_score: 0.50,
+				traffic_light: TrafficLight::Red,
+				phonemes: Vec::new(),
+			},
+		];
+
+		let mut card2 = CoachDiagnosis::pending(t2, "I ran into a timeout bug.".into());
+		card2.status = AnalysisStatus::Completed;
+		card2.grammar_corrected = "I ran into a timeout bug.".into();
+		card2.native_workplace = "I ran into an intermittent timeout issue.".into();
+		card2.chinglish_note_zh = "職場上用 intermittent issue 更精確。".into();
+		card2.collocations_to_save = vec!["On Track To".into()];
+		card2.words = vec![WordTiming {
+			word: "timeout".into(),
+			start_ms: Millis(0),
+			end_ms: Millis(400),
+			pronunciation_score: 0.70,
+			traffic_light: TrafficLight::Yellow,
+			phonemes: Vec::new(),
+		}];
+
+		let mut stages = HashMap::new();
+		stages.insert(t1, TurnLearningStage::Mastered);
+		stages.insert(t2, TurnLearningStage::NeedsUptake);
+
+		let mut retry_gains = HashMap::new();
+		retry_gains.insert(t1, 14.5);
+		retry_gains.insert(t2, 6.0);
+
+		let summary = build_session_summary(&mission, &turns, &[&card1, &card2], &stages, &retry_gains);
+		assert_eq!(summary.user_turns, 2);
+		assert_eq!(summary.target_turns, 2);
+		assert!(summary.mission_completed);
+		assert_eq!(summary.targets_used, 2);
+		assert_eq!(summary.targets_total, 3);
+		assert_eq!(summary.total_diagnosed_turns, 2);
+		assert_eq!(summary.uptake_completed, 1);
+		assert!((summary.avg_pronunciation_pct.unwrap() - 70.0).abs() < 0.01);
+		assert_eq!(summary.best_retry_gain_pct, Some(14.5));
+		assert_eq!(summary.upgrades.len(), 2);
+		assert_eq!(summary.upgrades[0].retry_delta_pct, Some(14.5));
+		assert_eq!(
+			summary.upgrades[1].upgraded,
+			"I ran into an intermittent timeout issue."
+		);
+		assert_eq!(summary.saved_collocations, vec!["on track to", "ship on time"]);
+		assert_eq!(summary.weak_words, vec!["finish", "timeout"]);
+
+		mission.extend_turns(3);
+		assert_eq!(mission.effective_target_turns(), 5);
+		let extended = build_session_summary(&mission, &turns, &[&card1, &card2], &stages, &retry_gains);
+		assert!(!extended.mission_completed);
+	}
+}

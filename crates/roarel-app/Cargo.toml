@@ -1,0 +1,49 @@
+[package]
+name = "roarel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+official-release = [
+	"dep:rustls",
+	"dep:serde",
+	"dep:serde_json",
+	"dep:sha2",
+	"dep:tempfile",
+	"dep:ureq",
+	"dep:url",
+	"dep:windows-sys",
+	"dep:zip",
+]
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+roarel-audio = { path = "../roarel-audio" }
+roarel-domain = { path = "../roarel-domain" }
+roarel-pipeline = { path = "../roarel-pipeline" }
+roarel-providers = { path = "../roarel-providers" }
+roarel-storage = { path = "../roarel-storage" }
+rustls = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ureq = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+zip = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource.workspace = true
+
+[lints]
+workspace = true

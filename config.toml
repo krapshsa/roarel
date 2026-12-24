@@ -1,0 +1,73 @@
+# Roarel local-first offline AI speaking coach configuration
+# All paths are resolved relative to the project root directory.
+
+active_profile = "offline_rtx4080"
+
+[learner]
+ui_locale = "zh_tw"
+target_accent = "general_american" # "general_american" | "british_rp"
+proficiency_level = "B1-B2"
+scenario = "Daily conversation and workplace small talk"
+speech_rate = 1.0
+silence_grace_ms = 1800
+turn_mode = "toggle_to_talk" # "toggle_to_talk" | "push_to_talk" | "hands_free"
+voice_reference_path = ""
+mission_target_turns = 5
+guided_uptake = true
+
+[paths]
+runtime_dir = "runtime"
+models_dir = "models"
+data_dir = "data"
+sqlite_db = "data/roarel.db"
+audio_dir = "data/audio"
+ffmpeg_bin = "runtime/bin/ffmpeg.exe"
+ffprobe_bin = "runtime/bin/ffprobe.exe"
+llama_server_bin = "runtime/bin/llama-server.exe"
+onnxruntime_dll = "runtime/bin/onnxruntime.dll"
+
+[profiles.mock_dev]
+vad_backend = "mock"
+turn_detector_backend = "silence_grace"
+asr_backend = "mock"
+llm_backend = "mock"
+tts_backend = "mock"
+aligner_backend = "stub"
+gop_backend = "stub"
+pitch_backend = "stub"
+
+[profiles.offline_rtx4080]
+vad_backend = "silero_vad_v5_onnx"
+vad_model_path = "models/vad/silero_vad.onnx"
+turn_detector_backend = "smart_turn_v3_onnx"
+turn_detector_model_path = "models/vad/smart-turn-v3.2-cpu.onnx"
+asr_backend = "cohere_transcribe_2_nano_onnx"
+asr_model_path = "models/asr/cohere-transcribe-2.0-nano"
+llm_backend = "llama_server_local"
+llm_model_path = "models/llm/gemma-4-12B-it-Q4_0.gguf"
+llm_mmproj_path = "models/llm/mmproj-gemma-4-12B-it-Q8_0.gguf"
+llm_device = "Vulkan0"
+llm_native_audio_input = true
+llm_host = "127.0.0.1"
+llm_port = 18080
+llm_ctx_size = 4096
+llm_parallel_slots = 1
+llm_gpu_layers = 99
+llm_kv_cache_quant = "q8_0"
+tts_backend = "llama_server_tts"
+tts_model_path = "models/tts/kokoro"
+tts_server_model_path = "models/tts/qwen3-tts/Qwen3-TTS-12Hz-1.7B-Base-Q4_K_M.gguf"
+tts_server_mmproj_path = "models/tts/qwen3-tts/mmproj-Qwen3-TTS-12Hz-1.7B-Base-Q8_0.gguf"
+tts_server_device = "Vulkan0"
+tts_server_port = 18081
+tts_speaker_us_wav = "models/tts/qwen3-tts/voices/us_warm.wav"
+tts_speaker_us_text = "Hey there! Honestly, I love chatting over a cup of coffee and hearing how your week is going."
+tts_speaker_uk_wav = "models/tts/qwen3-tts/voices/uk_rp.wav"
+tts_speaker_uk_text = "Hello there! It's lovely to catch up with you today and hear what you've been working on lately."
+aligner_backend = "mms_300m_fa_onnx"
+aligner_model_path = "models/pronunciation/mms-300m-fa-int8.onnx"
+gop_backend = "mms_ctc_gop"
+gop_model_path = "models/pronunciation/mms-vocab.json"
+cmudict_path = "models/pronunciation/cmudict.dict"
+pitch_backend = "swiftf0_onnx"
+pitch_model_path = "models/prosody/swiftf0.onnx"

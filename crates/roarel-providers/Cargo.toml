@@ -1,0 +1,22 @@
+[package]
+name = "roarel-providers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+roarel-domain = { path = "../roarel-domain" }
+ndarray.workspace = true
+ort.workspace = true
+realfft.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

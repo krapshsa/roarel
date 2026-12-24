@@ -1,0 +1,10 @@
+/target/
+/runtime/
+/models/
+/data/
+*.db
+*.db-shm
+*.db-wal
+*.wav
+.DS_Store
+Thumbs.db
