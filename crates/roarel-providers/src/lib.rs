@@ -1,3 +1,4 @@
+pub mod assets;
 pub mod cohere_asr;
 pub mod g2p_en;
 pub mod kokoro_tts;

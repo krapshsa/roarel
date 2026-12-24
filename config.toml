@@ -22,7 +22,6 @@ data_dir = "data"
 sqlite_db = "data/roarel.db"
 audio_dir = "data/audio"
 ffmpeg_bin = "runtime/bin/ffmpeg.exe"
-ffprobe_bin = "runtime/bin/ffprobe.exe"
 llama_server_bin = "runtime/bin/llama-server.exe"
 onnxruntime_dll = "runtime/bin/onnxruntime.dll"
 

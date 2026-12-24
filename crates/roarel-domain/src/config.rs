@@ -99,6 +99,7 @@ pub struct PathsConfig {
 	pub sqlite_db: String,
 	pub audio_dir: String,
 	pub ffmpeg_bin: String,
+	#[serde(default)]
 	pub ffprobe_bin: String,
 	pub llama_server_bin: String,
 	pub onnxruntime_dll: String,
@@ -308,6 +309,15 @@ mod tests {
 		assert!(resolved
 			.llama_server_path()
 			.ends_with(Path::new("runtime").join("bin").join("llama-server.exe")));
+		assert!(resolved.raw.paths.ffprobe_bin.is_empty());
+
+		let legacy_with_ffprobe = include_str!("../../../config.toml").replace(
+			"ffmpeg_bin = \"runtime/bin/ffmpeg.exe\"",
+			"ffmpeg_bin = \"runtime/bin/ffmpeg.exe\"\nffprobe_bin = \"runtime/bin/ffprobe.exe\"",
+		);
+		let parsed_legacy =
+			AppConfig::parse_str(&legacy_with_ffprobe).expect("legacy config with ffprobe_bin must parse");
+		assert_eq!(parsed_legacy.paths.ffprobe_bin, "runtime/bin/ffprobe.exe");
 	}
 
 	#[test]

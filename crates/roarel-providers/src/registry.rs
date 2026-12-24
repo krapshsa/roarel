@@ -1,4 +1,5 @@
 use crate::ProviderError;
+use crate::assets::{COHERE_REQUIRED_FILES, KOKORO_REQUIRED_FILES};
 use crate::cohere_asr::CohereTranscribeAsr;
 use crate::g2p_en::EnglishLexicon;
 use crate::kokoro_tts::KokoroOnnxTts;
@@ -94,6 +95,51 @@ fn path_size_bytes(path: &Path) -> (bool, u64) {
 	(false, 0)
 }
 
+fn file_size_nonempty(path: &Path) -> (bool, u64) {
+	let Ok(meta) = std::fs::metadata(path) else {
+		return (false, 0);
+	};
+	if meta.is_file() && meta.len() > 0 {
+		(true, meta.len())
+	} else {
+		(false, 0)
+	}
+}
+
+fn check_required_dir_files(dir: &Path, required: &[&str]) -> (bool, u64) {
+	let mut all_ok = !required.is_empty();
+	let mut total = 0u64;
+	for rel in required {
+		let (ok, sz) = file_size_nonempty(&dir.join(rel));
+		if ok {
+			total += sz;
+		} else {
+			all_ok = false;
+		}
+	}
+	(all_ok, total)
+}
+
+fn check_required_rel_paths(cfg: &ResolvedConfig, rel_paths: &[Option<&str>]) -> (bool, u64) {
+	let mut all_ok = false;
+	let mut total = 0u64;
+	let mut checked = 0usize;
+	for rel in rel_paths.iter().flatten() {
+		if rel.trim().is_empty() {
+			continue;
+		}
+		checked += 1;
+		let (ok, sz) = path_size_bytes(&cfg.resolve_rel(rel));
+		if ok {
+			all_ok = if checked == 1 { true } else { all_ok };
+			total += sz;
+		} else {
+			all_ok = false;
+		}
+	}
+	(checked > 0 && all_ok, total)
+}
+
 fn filename_stem(rel: &str) -> String {
 	Path::new(rel)
 		.file_name()
@@ -168,39 +214,28 @@ pub fn inspect_installed_runtime(cfg: &ResolvedConfig) -> InstalledRuntimeInfo {
 			installed: true,
 		},
 		InstalledAssetInfo {
-			role: "Media Toolkit".into(),
-			name: "FFmpeg / FFprobe (Portable)".into(),
-			accelerator: "CPU".into(),
+			role: "Optional · Media Toolkit".into(),
+			name: "FFmpeg (Portable · Non-WAV Media)".into(),
+			accelerator: if ff_ok {
+				"CPU".into()
+			} else {
+				"Optional".into()
+			},
 			size_bytes: ff_sz,
 			installed: ff_ok,
 		},
 	];
 
 	let mut models = Vec::new();
-	let mut push_model = |role: &str, rel_paths: &[Option<&str>], label: String, accel: String| {
-		let mut all_ok = false;
-		let mut total = 0u64;
-		let mut checked = 0usize;
-		for rel in rel_paths.iter().flatten() {
-			if rel.trim().is_empty() {
-				continue;
-			}
-			checked += 1;
-			let (ok, sz) = path_size_bytes(&cfg.resolve_rel(rel));
-			if ok {
-				all_ok = if checked == 1 { true } else { all_ok };
-				total += sz;
-			} else {
-				all_ok = false;
-			}
-		}
-		models.push(InstalledAssetInfo {
+	let build_model = |role: &str, rel_paths: &[Option<&str>], label: String, accel: String| {
+		let (installed, total) = check_required_rel_paths(cfg, rel_paths);
+		InstalledAssetInfo {
 			role: role.to_string(),
 			name: label,
 			accelerator: accel,
 			size_bytes: total,
-			installed: checked > 0 && all_ok,
-		});
+			installed,
+		}
 	};
 
 	if profile.llm_backend == "llama_server_local" {
@@ -219,7 +254,7 @@ pub fn inspect_installed_runtime(cfg: &ResolvedConfig) -> InstalledRuntimeInfo {
 		} else {
 			gpu_dev.to_string()
 		};
-		push_model(
+		models.push(build_model(
 			"LLM Brain & Coach",
 			&[
 				profile.llm_model_path.as_deref(),
@@ -227,10 +262,15 @@ pub fn inspect_installed_runtime(cfg: &ResolvedConfig) -> InstalledRuntimeInfo {
 			],
 			label,
 			accel,
-		);
+		));
 	}
 
-	if profile.tts_backend == "llama_server_tts" {
+	if profile.tts_backend == "llama_server_tts"
+		|| profile
+			.tts_server_model_path
+			.as_deref()
+			.is_some_and(|s| !s.trim().is_empty())
+	{
 		let tts_name = profile
 			.tts_server_model_path
 			.as_deref()
@@ -241,41 +281,63 @@ pub fn inspect_installed_runtime(cfg: &ResolvedConfig) -> InstalledRuntimeInfo {
 			.as_deref()
 			.or(profile.llm_device.as_deref())
 			.unwrap_or("Vulkan0");
-		push_model(
-			"Conversational TTS",
+		let (installed, size_bytes) = check_required_rel_paths(
+			cfg,
 			&[
 				profile.tts_server_model_path.as_deref(),
 				profile.tts_server_mmproj_path.as_deref(),
 			],
-			format!("{tts_name} + Codec mmproj"),
-			format!("{tts_dev} (Streaming ICL)"),
 		);
+		models.push(InstalledAssetInfo {
+			role: if installed {
+				"Conversational TTS".into()
+			} else {
+				"Optional · Conversational TTS".into()
+			},
+			name: format!("{tts_name} + Codec mmproj"),
+			accelerator: if installed {
+				format!("{tts_dev} (Streaming ICL)")
+			} else {
+				"Optional · Fallback: Kokoro".into()
+			},
+			size_bytes,
+			installed,
+		});
 	}
 
 	if let Some(kokoro_rel) = profile.tts_model_path.as_deref() {
-		push_model(
-			if profile.tts_backend == "llama_server_tts" {
-				"Word & Drill TTS"
+		let (installed, size_bytes) =
+			check_required_dir_files(&cfg.resolve_rel(kokoro_rel), KOKORO_REQUIRED_FILES);
+		models.push(InstalledAssetInfo {
+			role: if profile.tts_backend == "llama_server_tts" {
+				"Word & Drill TTS".into()
 			} else {
-				"Primary TTS"
+				"Primary TTS".into()
 			},
-			&[Some(kokoro_rel)],
-			"Kokoro-82M FP16 ONNX + 6 Voices".into(),
-			"ONNX CPU".into(),
-		);
+			name: "Kokoro-82M FP16 ONNX + 6 Voices".into(),
+			accelerator: "ONNX CPU".into(),
+			size_bytes,
+			installed,
+		});
 	}
 
 	if profile.asr_backend != "mock" {
-		push_model(
-			"Speech Recognition (ASR)",
-			&[profile.asr_model_path.as_deref()],
-			"Cohere Transcribe 2.0 Nano ONNX".into(),
-			"ONNX CPU".into(),
-		);
+		let (installed, size_bytes) = profile
+			.asr_model_path
+			.as_deref()
+			.map(|rel| check_required_dir_files(&cfg.resolve_rel(rel), COHERE_REQUIRED_FILES))
+			.unwrap_or((false, 0));
+		models.push(InstalledAssetInfo {
+			role: "Speech Recognition (ASR)".into(),
+			name: "Cohere Transcribe 2.0 Nano ONNX".into(),
+			accelerator: "ONNX CPU".into(),
+			size_bytes,
+			installed,
+		});
 	}
 
 	if profile.aligner_backend != "stub" {
-		push_model(
+		models.push(build_model(
 			"Pronunciation & GOP",
 			&[
 				profile.aligner_model_path.as_deref(),
@@ -284,34 +346,34 @@ pub fn inspect_installed_runtime(cfg: &ResolvedConfig) -> InstalledRuntimeInfo {
 			],
 			"Meta MMS-300M FA INT8 + CMUdict".into(),
 			"ONNX CPU".into(),
-		);
+		));
 	}
 
 	if profile.pitch_backend != "stub" {
-		push_model(
+		models.push(build_model(
 			"Pitch & Intonation",
 			&[profile.pitch_model_path.as_deref()],
 			"SwiftF0 ONNX".into(),
 			"ONNX CPU".into(),
-		);
+		));
 	}
 
 	if profile.vad_backend != "mock" {
-		push_model(
+		models.push(build_model(
 			"Voice Activity (VAD)",
 			&[profile.vad_model_path.as_deref()],
 			"Silero VAD v5 ONNX".into(),
 			"ONNX CPU".into(),
-		);
+		));
 	}
 
 	if profile.turn_detector_backend != "silence_grace" {
-		push_model(
+		models.push(build_model(
 			"End-of-Turn Detector",
 			&[profile.turn_detector_model_path.as_deref()],
 			"Smart Turn v3.2 ONNX".into(),
 			"ONNX CPU".into(),
-		);
+		));
 	}
 
 	let total_models_bytes: u64 = models.iter().map(|m| m.size_bytes).sum();
@@ -745,5 +807,87 @@ mod tests {
 		assert_eq!(info.accelerators.len(), 4);
 		assert!(info.models.len() >= 7);
 		assert!(!info.active_summary.is_empty());
+		let ffmpeg = info
+			.accelerators
+			.iter()
+			.find(|a| a.role == "Optional · Media Toolkit")
+			.expect("FFmpeg must be listed as Optional · Media Toolkit");
+		assert!(!ffmpeg.name.to_ascii_lowercase().contains("ffprobe"));
+	}
+
+	#[test]
+	fn checks_all_required_files_for_cohere_and_kokoro_and_marks_missing_qwen3_optional() {
+		let dir = std::env::temp_dir().join(format!(
+			"roarel_registry_strict_{}",
+			std::process::id()
+		));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+
+		let raw = AppConfig::parse_str(include_str!("../../../config.toml")).unwrap();
+		let cfg = ResolvedConfig {
+			root_dir: dir.clone(),
+			raw,
+		};
+
+		// Populate only partial Cohere (1 of 6 files) and partial Kokoro (model without voices).
+		let cohere_dir = cfg.resolve_rel("models/asr/cohere-transcribe-2.0-nano");
+		std::fs::create_dir_all(&cohere_dir).unwrap();
+		std::fs::write(cohere_dir.join("tokenizer.json"), b"{}").unwrap();
+
+		let kokoro_dir = cfg.resolve_rel("models/tts/kokoro");
+		std::fs::create_dir_all(&kokoro_dir).unwrap();
+		std::fs::write(kokoro_dir.join("model_fp16.onnx"), b"onnx").unwrap();
+
+		let partial = inspect_installed_runtime(&cfg);
+		let cohere = partial
+			.models
+			.iter()
+			.find(|m| m.role == "Speech Recognition (ASR)")
+			.unwrap();
+		assert!(!cohere.installed, "partial Cohere dir must not count as installed");
+
+		let kokoro = partial
+			.models
+			.iter()
+			.find(|m| m.name.contains("Kokoro"))
+			.unwrap();
+		assert!(!kokoro.installed, "Kokoro without voices must not count as installed");
+
+		let qwen = partial
+			.models
+			.iter()
+			.find(|m| m.name.contains("Qwen3-TTS"))
+			.expect("Qwen3-TTS must remain visible when configured");
+		assert!(!qwen.installed);
+		assert!(qwen.role.contains("Optional"));
+
+		// Now populate all required Cohere and Kokoro files.
+		for rel in COHERE_REQUIRED_FILES {
+			let p = cohere_dir.join(rel);
+			std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+			std::fs::write(&p, b"data").unwrap();
+		}
+		for rel in KOKORO_REQUIRED_FILES {
+			let p = kokoro_dir.join(rel);
+			std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+			std::fs::write(&p, b"data").unwrap();
+		}
+
+		let complete = inspect_installed_runtime(&cfg);
+		assert!(complete
+			.models
+			.iter()
+			.find(|m| m.role == "Speech Recognition (ASR)")
+			.unwrap()
+			.installed);
+		assert!(complete
+			.models
+			.iter()
+			.find(|m| m.name.contains("Kokoro"))
+			.unwrap()
+			.installed);
+
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 }

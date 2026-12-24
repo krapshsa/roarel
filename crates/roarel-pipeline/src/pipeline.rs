@@ -1,5 +1,8 @@
 use roarel_audio::engine::AudioEngine;
-use roarel_audio::wav::{read_pcm_i16_wav, write_pcm_i16_wav_atomic};
+use roarel_audio::resample::resample_mono_sinc;
+use roarel_audio::wav::{
+	f32_to_i16_pcm, i16_to_f32_pcm, read_pcm_i16_wav, write_pcm_i16_wav_atomic,
+};
 use roarel_domain::audio_slicing::slice_word_with_default_padding;
 use roarel_domain::feedback_parser::{
 	build_completed_diagnosis, coach_json_schema, contains_cjk, parse_coach_llm_output,
@@ -2620,11 +2623,65 @@ async fn build_material_card_from_path(
 			)
 			.await
 		}
-		"mp4" | "mkv" | "mov" | "mp3" | "wav" | "m4a" | "flac" => {
+		"wav" => {
+			const MAX_WARMUP_CLIP_SECONDS: usize = 8;
+			const MAX_WARMUP_CLIP_SAMPLES_16K: usize =
+				STANDARD_SAMPLE_RATE_HZ as usize * MAX_WARMUP_CLIP_SECONDS;
+
+			let clip_rel = format!("data/materials/{material_id}.wav");
+			let clip_full = config.resolve_rel(&clip_rel);
+			let path_in = path.to_path_buf();
+			let clip_out = clip_full.clone();
+
+			let samples_16k = tokio::task::spawn_blocking(move || -> Result<Vec<i16>, String> {
+				let (raw_samples, sr) =
+					read_pcm_i16_wav(&path_in).map_err(|e| format!("read wav failed: {e}"))?;
+				if sr.0 == 0 {
+					return Err("invalid WAV sample rate (0 Hz)".into());
+				}
+				let mut samples_16k = if sr.0 == STANDARD_SAMPLE_RATE_HZ {
+					raw_samples
+				} else {
+					let max_input = (sr.0 as usize)
+						.saturating_mul(MAX_WARMUP_CLIP_SECONDS)
+						.min(raw_samples.len());
+					let f32_in = i16_to_f32_pcm(&raw_samples[..max_input]);
+					let resampled = resample_mono_sinc(&f32_in, sr.0, STANDARD_SAMPLE_RATE_HZ);
+					f32_to_i16_pcm(&resampled)
+				};
+				samples_16k.truncate(MAX_WARMUP_CLIP_SAMPLES_16K);
+				write_pcm_i16_wav_atomic(
+					&clip_out,
+					&samples_16k,
+					SampleRateHz(STANDARD_SAMPLE_RATE_HZ),
+				)
+				.map_err(|e| format!("write clip wav failed: {e}"))?;
+				Ok(samples_16k)
+			})
+			.await
+			.map_err(|e| format!("wav ingest join error: {e}"))??;
+
+			let asr = providers
+				.asr
+				.transcribe(&samples_16k, SampleRateHz(STANDARD_SAMPLE_RATE_HZ), AsrMode::Clean)
+				.await
+				.map_err(|e| format!("clip ASR failed: {e}"))?;
+			generate_warmup_card_from_text(
+				providers,
+				profile,
+				material_id,
+				path.display().to_string(),
+				MaterialSourceType::LocalMedia,
+				&asr.text,
+				Some(clip_rel),
+			)
+			.await
+		}
+		"mp4" | "mkv" | "mov" | "mp3" | "m4a" | "flac" => {
 			let ffmpeg = config.ffmpeg_path();
 			if !ffmpeg.exists() {
 				return Err(format!(
-					"missing portable ffmpeg at {}",
+					"FFmpeg is not installed at {}. Install the optional FFmpeg toolkit in Settings to import .{ext} files, or convert to .wav first.",
 					ffmpeg.display()
 				));
 			}
@@ -3380,5 +3437,49 @@ mod tests {
 		assert!(prompt.contains("IMPLICIT RECAST"));
 		assert!(prompt.contains("Works as a software engineer"));
 		assert!(prompt.contains("TURN PACING CUE"));
+	}
+
+	#[tokio::test]
+	async fn wav_material_ingest_runs_without_ffmpeg_and_caps_to_8s_16khz() {
+		let dir = std::env::temp_dir().join(format!("roarel_wav_ingest_{}", uuid::Uuid::now_v7()));
+		std::fs::create_dir_all(&dir).unwrap();
+
+		let toml = include_str!("../../../config.toml")
+			.replace("active_profile = \"offline_rtx4080\"", "active_profile = \"mock_dev\"");
+		let raw = roarel_domain::config::AppConfig::parse_str(&toml).unwrap();
+		let cfg = ResolvedConfig {
+			root_dir: dir.clone(),
+			raw,
+		};
+		assert!(!cfg.ffmpeg_path().exists(), "test must have no ffmpeg.exe");
+
+		let providers = ProviderBundle::build_from_config(&cfg).unwrap();
+		let profile = LearnerProfile::default();
+
+		// Write a 10-second 48 kHz mono WAV file.
+		let wav_src = dir.join("sample_48k.wav");
+		let samples_48k: Vec<i16> = (0..480_000)
+			.map(|i| ((i % 100) as i16 - 50) * 200)
+			.collect();
+		write_pcm_i16_wav_atomic(&wav_src, &samples_48k, SampleRateHz(48_000)).unwrap();
+
+		let card = build_material_card_from_path(&cfg, &providers, &profile, &wav_src)
+			.await
+			.expect("pure-Rust .wav ingest must succeed without ffmpeg.exe");
+		assert_eq!(card.source_type, MaterialSourceType::LocalMedia);
+		let clip_rel = card.clip_audio_rel_path.expect("clip wav path must be saved");
+		let (clip_samples, clip_sr) = read_pcm_i16_wav(&cfg.resolve_rel(&clip_rel)).unwrap();
+		assert_eq!(clip_sr.0, STANDARD_SAMPLE_RATE_HZ);
+		assert_eq!(clip_samples.len(), 128_000, "clip must be capped to 8 seconds at 16 kHz");
+
+		// Non-WAV without ffmpeg.exe must report a clear Settings guidance error.
+		let mp3_src = dir.join("sample.mp3");
+		std::fs::write(&mp3_src, b"not-real-mp3").unwrap();
+		let err = build_material_card_from_path(&cfg, &providers, &profile, &mp3_src)
+			.await
+			.expect_err("non-WAV without ffmpeg must fail cleanly");
+		assert!(err.contains("Settings"), "error must tell user FFmpeg can be installed in Settings: {err}");
+
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 }
