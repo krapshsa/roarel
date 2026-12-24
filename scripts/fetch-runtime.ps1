@@ -1,6 +1,5 @@
 param(
 	[switch]$CheckOnly,
-	[switch]$IncludeFfmpeg,
 	[ValidateSet("Vulkan", "Cuda")]
 	[string]$Backend = "Vulkan",
 	[ValidateSet("Auto", "FastMirror", "Official")]
@@ -198,12 +197,9 @@ $ExpectedFiles = @(
 	@{ Name = "onnxruntime.dll"; Path = (Join-Path $RuntimeBin "onnxruntime.dll"); RequiredIn = "CPU ONNX speech & acoustics" },
 	@{ Name = "llama-server.exe"; Path = (Join-Path $RuntimeBin "llama-server.exe"); RequiredIn = "Offline $Backend LLM & Qwen3-TTS" },
 	@{ Name = $BackendDllName; Path = (Join-Path $RuntimeBin $BackendDllName); RequiredIn = "Offline $Backend GPU runtime" },
-	@{ Name = "mtmd.dll"; Path = (Join-Path $RuntimeBin "mtmd.dll"); RequiredIn = "Offline $Backend multimodal runtime" }
+	@{ Name = "mtmd.dll"; Path = (Join-Path $RuntimeBin "mtmd.dll"); RequiredIn = "Offline $Backend multimodal runtime" },
+	@{ Name = "ffmpeg.exe"; Path = (Join-Path $RuntimeBin "ffmpeg.exe"); RequiredIn = "Warmup media audio conversion" }
 )
-
-if ($IncludeFfmpeg) {
-	$ExpectedFiles += @{ Name = "ffmpeg.exe"; Path = (Join-Path $RuntimeBin "ffmpeg.exe"); RequiredIn = "Optional non-WAV media warmups" }
-}
 
 Write-Host "Runtime directory: $RuntimeBin (llama.cpp backend: $Backend, mirror: $Mirror)"
 $Missing = @()
@@ -227,10 +223,10 @@ $NeedLlama = $ForceLlama -or
 	(-not (Test-FileNonEmpty (Join-Path $RuntimeBin "llama-server.exe"))) -or
 	(-not (Test-FileNonEmpty (Join-Path $RuntimeBin $BackendDllName))) -or
 	(-not (Test-FileNonEmpty (Join-Path $RuntimeBin "mtmd.dll")))
-$NeedFfmpeg = $IncludeFfmpeg -and (-not (Test-FileNonEmpty (Join-Path $RuntimeBin "ffmpeg.exe")))
+$NeedFfmpeg = -not (Test-FileNonEmpty (Join-Path $RuntimeBin "ffmpeg.exe"))
 
 if (-not $NeedOrt -and -not $NeedLlama -and -not $NeedFfmpeg) {
-	Write-Host "All selected portable runtime binaries are already installed under $RuntimeBin."
+	Write-Host "All required portable runtime binaries are already installed under $RuntimeBin."
 	exit 0
 }
 
@@ -321,7 +317,7 @@ if ($NeedFfmpeg) {
 	$StepIndex += 1
 	$ffZip = Join-Path $TempDir "ffmpeg-master-latest-win64-gpl.zip"
 	$ffUrls = Get-GitHubCandidateUrls @($FfmpegUrl) $PreferFast
-	Download-Resumable $ffUrls $ffZip "FFmpeg Win64 GPL (optional)" $StepIndex $TotalSteps
+	Download-Resumable $ffUrls $ffZip "FFmpeg Win64 GPL" $StepIndex $TotalSteps
 	$extractDir = Join-Path $TempDir "ffmpeg"
 	Extract-ZipClean $ffZip $extractDir
 	$foundFfmpeg = Get-ChildItem -Path $extractDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
@@ -336,4 +332,4 @@ if ($NeedFfmpeg) {
 	Write-Host "Installed ffmpeg.exe"
 }
 
-Write-Host "Done. All selected portable runtime binaries installed under $RuntimeBin."
+Write-Host "Done. All required portable runtime binaries installed under $RuntimeBin."

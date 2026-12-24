@@ -1,8 +1,6 @@
 param(
 	[switch]$CheckOnly,
 	[switch]$SkipLlm,
-	[switch]$IncludeQwenTts,
-	[switch]$SkipVulkanTts,
 	[ValidateSet("Auto", "FastMirror", "Official")]
 	[string]$Mirror = "Auto"
 )
@@ -182,55 +180,6 @@ $Downloads = @(
 		RemotePath = "smart-turn-v3.2-cpu.onnx"
 	},
 	@{
-		Name = "Kokoro voice af_heart (US Female Warm)"
-		RelPath = "tts\kokoro\voices\af_heart.bin"
-		Kind = "HuggingFace"
-		Repo = "onnx-community/Kokoro-82M-v1.0-ONNX"
-		RemotePath = "voices/af_heart.bin"
-	},
-	@{
-		Name = "Kokoro voice af_bella (US Female Clear)"
-		RelPath = "tts\kokoro\voices\af_bella.bin"
-		Kind = "HuggingFace"
-		Repo = "onnx-community/Kokoro-82M-v1.0-ONNX"
-		RemotePath = "voices/af_bella.bin"
-	},
-	@{
-		Name = "Kokoro voice am_michael (US Male Natural)"
-		RelPath = "tts\kokoro\voices\am_michael.bin"
-		Kind = "HuggingFace"
-		Repo = "onnx-community/Kokoro-82M-v1.0-ONNX"
-		RemotePath = "voices/am_michael.bin"
-	},
-	@{
-		Name = "Kokoro voice am_fenrir (US Male Calm)"
-		RelPath = "tts\kokoro\voices\am_fenrir.bin"
-		Kind = "HuggingFace"
-		Repo = "onnx-community/Kokoro-82M-v1.0-ONNX"
-		RemotePath = "voices/am_fenrir.bin"
-	},
-	@{
-		Name = "Kokoro voice bf_emma (UK Female RP)"
-		RelPath = "tts\kokoro\voices\bf_emma.bin"
-		Kind = "HuggingFace"
-		Repo = "onnx-community/Kokoro-82M-v1.0-ONNX"
-		RemotePath = "voices/bf_emma.bin"
-	},
-	@{
-		Name = "Kokoro voice bm_george (UK Male RP)"
-		RelPath = "tts\kokoro\voices\bm_george.bin"
-		Kind = "HuggingFace"
-		Repo = "onnx-community/Kokoro-82M-v1.0-ONNX"
-		RemotePath = "voices/bm_george.bin"
-	},
-	@{
-		Name = "Kokoro-82M v1.0 FP16 ONNX"
-		RelPath = "tts\kokoro\model_fp16.onnx"
-		Kind = "HuggingFace"
-		Repo = "onnx-community/Kokoro-82M-v1.0-ONNX"
-		RemotePath = "onnx/model_fp16.onnx"
-	},
-	@{
 		Name = "MMS-300M Forced Aligner vocab"
 		RelPath = "pronunciation\mms-vocab.json"
 		Kind = "HuggingFace"
@@ -252,6 +201,20 @@ $Downloads = @(
 		Kind = "HuggingFace"
 		Repo = "romara-labs/mms-300m-1130-forced-aligner-ONNX"
 		RemotePath = "model.q8.onnx"
+	},
+	@{
+		Name = "Qwen3-TTS 12Hz 1.7B Base mmproj Q8_0"
+		RelPath = "tts\qwen3-tts\mmproj-Qwen3-TTS-12Hz-1.7B-Base-Q8_0.gguf"
+		Kind = "HuggingFace"
+		Repo = "ggml-org/Qwen3-TTS-12Hz-1.7B-Base-GGUF"
+		RemotePath = "mmproj-Qwen3-TTS-12Hz-1.7B-Base-Q8_0.gguf"
+	},
+	@{
+		Name = "Qwen3-TTS 12Hz 1.7B Base Q4_K_M GGUF"
+		RelPath = "tts\qwen3-tts\Qwen3-TTS-12Hz-1.7B-Base-Q4_K_M.gguf"
+		Kind = "HuggingFace"
+		Repo = "ggml-org/Qwen3-TTS-12Hz-1.7B-Base-GGUF"
+		RemotePath = "Qwen3-TTS-12Hz-1.7B-Base-Q4_K_M.gguf"
 	},
 	@{
 		Name = "Cohere Transcribe 2.0 Nano decoder graph"
@@ -316,26 +279,7 @@ if (-not $SkipLlm) {
 	)
 }
 
-if ($IncludeQwenTts -and (-not $SkipVulkanTts)) {
-	$Downloads += @(
-		@{
-			Name = "Qwen3-TTS 12Hz 1.7B Base mmproj Q8_0"
-			RelPath = "tts\qwen3-tts\mmproj-Qwen3-TTS-12Hz-1.7B-Base-Q8_0.gguf"
-			Kind = "HuggingFace"
-			Repo = "ggml-org/Qwen3-TTS-12Hz-1.7B-Base-GGUF"
-			RemotePath = "mmproj-Qwen3-TTS-12Hz-1.7B-Base-Q8_0.gguf"
-		},
-		@{
-			Name = "Qwen3-TTS 12Hz 1.7B Base Q4_K_M GGUF"
-			RelPath = "tts\qwen3-tts\Qwen3-TTS-12Hz-1.7B-Base-Q4_K_M.gguf"
-			Kind = "HuggingFace"
-			Repo = "ggml-org/Qwen3-TTS-12Hz-1.7B-Base-GGUF"
-			RemotePath = "Qwen3-TTS-12Hz-1.7B-Base-Q4_K_M.gguf"
-		}
-	)
-}
-
-Write-Host "Models directory: $ModelsDir (mirror: $Mirror, qwen3-tts: $(if ($IncludeQwenTts -and (-not $SkipVulkanTts)) { 'included' } else { 'optional' }))"
+Write-Host "Models directory: $ModelsDir (mirror: $Mirror$(if ($SkipLlm) { ', llm: skipped' } else { '' }))"
 $Missing = @()
 $PartialCount = 0
 foreach ($m in $Downloads) {
