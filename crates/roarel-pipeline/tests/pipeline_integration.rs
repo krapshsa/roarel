@@ -339,6 +339,8 @@ fn delete_session_and_clear_inactive_sessions_remove_db_and_wav_dirs() {
 	assert!(!dir_s3.exists(), "s3 audio dir must be removed");
 
 	let s4 = orch.start_new_session().unwrap();
+	orch.simulate_sample_turn();
+	wait_for_user_turn_committed(&rx);
 	assert_eq!(orch.list_sessions(10).len(), 2);
 
 	let cleared = orch.clear_inactive_sessions().unwrap();
@@ -356,6 +358,10 @@ fn delete_session_and_clear_inactive_sessions_remove_db_and_wav_dirs() {
 	assert!(last_res.1.is_empty());
 	assert!(last_res.2.is_empty());
 	assert_eq!(orch.active_session_id(), last_res.0);
+	assert!(
+		orch.list_sessions(10).is_empty(),
+		"deleting the last session must leave list_sessions empty"
+	);
 
 	drop(orch);
 	let _ = std::fs::remove_dir_all(&root);
@@ -933,5 +939,40 @@ fn fresh_launch_and_new_session_do_not_auto_create_empty_session_cards() {
 	);
 
 	drop(orch);
+	let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn reopening_db_with_legacy_empty_sessions_prunes_them_on_startup() {
+	let root = std::env::temp_dir().join(format!("coach_prune_legacy_{}", uuid::Uuid::now_v7()));
+	std::fs::create_dir_all(&root).unwrap();
+	let cfg = test_config(root.clone());
+	{
+		let store = CoachStore::open(&cfg.sqlite_db_path()).unwrap();
+		let stale1 = roarel_domain::models::SessionId::new_v7();
+		let stale2 = roarel_domain::models::SessionId::new_v7();
+		let profile = roarel_domain::models::LearnerProfile::default();
+		store.create_session(stale1, &profile, &[], 1_000).unwrap();
+		store.create_session(stale2, &profile, &[], 2_000).unwrap();
+		assert_eq!(store.list_sessions(10).unwrap().len(), 2);
+	}
+
+	let store = CoachStore::open(&cfg.sqlite_db_path()).unwrap();
+	let providers = Arc::new(ProviderBundle::build_from_config(&cfg).unwrap());
+	let audio = Arc::new(AudioEngine::new_headless());
+	let (orch, _rx) = CoachOrchestrator::new(cfg.clone(), audio, providers, store).unwrap();
+
+	assert!(
+		orch.list_sessions(20).is_empty(),
+		"startup must prune legacy 0-turn empty sessions"
+	);
+	let reopened = CoachStore::open(&cfg.sqlite_db_path()).unwrap();
+	assert!(
+		reopened.list_sessions(20).unwrap().is_empty(),
+		"legacy empty rows must be removed from SQLite sessions table on startup"
+	);
+
+	drop(orch);
+	drop(reopened);
 	let _ = std::fs::remove_dir_all(&root);
 }

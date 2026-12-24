@@ -133,6 +133,7 @@ struct ActiveSprintRound {
 
 struct OrchestratorState {
 	session_id: SessionId,
+	session_persisted: bool,
 	seq: u32,
 	settings: UserSettings,
 	profile: LearnerProfile,
@@ -238,14 +239,18 @@ impl CoachOrchestrator {
 		let mode = turn_control_mode_from_settings(&settings);
 		let mission_target_turns = settings.mission_target_turns;
 
-		let (session_id, existing_turns) = if let Some((sid, _)) = store.latest_session()? {
-			let turns = store.list_turns(sid)?;
-			(sid, turns)
-		} else {
-			let sid = SessionId::new_v7();
-			store.create_session(sid, &profile, &[], now_epoch_ms())?;
-			(sid, Vec::new())
-		};
+		let _ = store.delete_empty_sessions();
+		let (session_id, existing_turns, session_persisted) =
+			if let Some((sid, _)) = store.latest_session()? {
+				let turns = store.list_turns(sid)?;
+				if !turns.is_empty() {
+					(sid, turns, true)
+				} else {
+					(SessionId::new_v7(), Vec::new(), false)
+				}
+			} else {
+				(SessionId::new_v7(), Vec::new(), false)
+			};
 
 		let seq = existing_turns.last().map(|t| t.seq).unwrap_or(0);
 		let history = turns_to_chat_history(&existing_turns);
@@ -258,6 +263,7 @@ impl CoachOrchestrator {
 
 		let inner = Arc::new(Mutex::new(OrchestratorState {
 			session_id,
+			session_persisted,
 			seq,
 			settings,
 			profile,
@@ -654,14 +660,14 @@ impl CoachOrchestrator {
 		if text.is_empty() {
 			return;
 		}
-		let (session_id, seq) = {
+		let (session_id, seq, profile) = {
 			let mut st = self.inner.lock().unwrap();
 			st.seq += 1;
 			st.history.push(ChatMessage {
 				role: "assistant".into(),
 				content: text.clone(),
 			});
-			(st.session_id, st.seq)
+			(st.session_id, st.seq, st.profile.clone())
 		};
 		let turn = TurnRecord {
 			turn_id: TurnId::new_v7(),
@@ -673,6 +679,7 @@ impl CoachOrchestrator {
 			duration_ms: Millis(0),
 			created_at_epoch_ms: now_epoch_ms(),
 		};
+		let _ = ensure_session_persisted(&self.store, &self.inner, session_id, &profile);
 		let _ = self.store.lock().unwrap().insert_turn(&turn);
 		let _ = self.ui_tx.send(PipelineEvent::AssistantTurnCompleted(turn));
 		if self.is_ready() {
@@ -704,7 +711,7 @@ impl CoachOrchestrator {
 		self.store
 			.lock()
 			.unwrap()
-			.list_sessions(limit)
+			.list_non_empty_sessions(limit)
 			.unwrap_or_default()
 	}
 
@@ -762,6 +769,7 @@ impl CoachOrchestrator {
 		{
 			let mut st = self.inner.lock().unwrap();
 			st.session_id = session_id;
+			st.session_persisted = true;
 			st.seq = seq;
 			st.history = history;
 			st.turn_state = TurnState::Idle;
@@ -786,16 +794,21 @@ impl CoachOrchestrator {
 	}
 
 	pub fn set_scenario(&self, scenario: String) {
-		let (sid, profile) = {
+		let to_persist = {
 			let mut st = self.inner.lock().unwrap();
 			st.profile.scenario = scenario;
-			(st.session_id, st.profile.clone())
+			if st.session_persisted {
+				Some((st.session_id, st.profile.clone()))
+			} else {
+				None
+			}
 		};
-		if let Err(err) = self
-			.store
-			.lock()
-			.unwrap()
-			.update_session_profile(sid, &profile)
+		if let Some((sid, profile)) = to_persist
+			&& let Err(err) = self
+				.store
+				.lock()
+				.unwrap()
+				.update_session_profile(sid, &profile)
 		{
 			tracing::warn!(error = %err, session_id = %sid, "failed to persist session profile");
 		}
@@ -804,17 +817,13 @@ impl CoachOrchestrator {
 	pub fn start_new_session(&self) -> anyhow::Result<SessionId> {
 		self.trigger_barge_in_or_cancel();
 		let sid = SessionId::new_v7();
-		let profile = {
+		{
 			let mut st = self.inner.lock().unwrap();
 			st.session_id = sid;
+			st.session_persisted = false;
 			st.seq = 0;
 			st.history.clear();
 			st.turn_state = TurnState::Idle;
-			st.profile.clone()
-		};
-		{
-			let store = self.store.lock().unwrap();
-			store.create_session(sid, &profile, &[], now_epoch_ms())?;
 		}
 		let _ = self.ui_tx.send(PipelineEvent::DueReviewCountChanged(0));
 		let _ = self.ui_tx.send(PipelineEvent::TurnStateChanged(TurnState::Idle));
@@ -832,7 +841,11 @@ impl CoachOrchestrator {
 		if was_active {
 			self.trigger_barge_in_or_cancel();
 		}
-		self.store.lock().unwrap().delete_session(session_id)?;
+		{
+			let store = self.store.lock().unwrap();
+			store.delete_session(session_id)?;
+			let _ = store.delete_empty_sessions();
+		}
 		let audio_dir = self.config.resolve_rel(&format!("data/audio/{session_id}"));
 		if audio_dir.exists() {
 			let _ = std::fs::remove_dir_all(&audio_dir);
@@ -842,8 +855,15 @@ impl CoachOrchestrator {
 			let _ = self.ui_tx.send(PipelineEvent::DueReviewCountChanged(due));
 			return Ok(None);
 		}
-		let next_existing = self.store.lock().unwrap().latest_session()?;
-		if let Some((next_sid, _)) = next_existing {
+		let next_existing = self
+			.store
+			.lock()
+			.unwrap()
+			.list_non_empty_sessions(1)?
+			.into_iter()
+			.next()
+			.map(|s| s.session_id);
+		if let Some(next_sid) = next_existing {
 			let (turns, cards) = self.switch_to_session(next_sid)?;
 			Ok(Some((next_sid, turns, cards)))
 		} else {
@@ -1770,7 +1790,10 @@ impl CoachOrchestrator {
 			.to_lowercase();
 		let key = format!("island:{slug}");
 		let now = now_epoch_ms();
-		let sid = self.active_session_id();
+		let (sid, profile) = {
+			let st = self.inner.lock().unwrap();
+			(st.session_id, st.profile.clone())
+		};
 		let item = ReviewItem {
 			id: ReviewItemId::new_v7(),
 			session_id: Some(sid),
@@ -1787,6 +1810,7 @@ impl CoachOrchestrator {
 			due_at_ms: now,
 			last_reviewed_at_ms: None,
 		};
+		ensure_session_persisted(&self.store, &self.inner, sid, &profile)?;
 		let due_total = {
 			let store = self.store.lock().unwrap();
 			store.upsert_review_item(&item)?;
@@ -2272,6 +2296,23 @@ struct FastReplyContext {
 	history_snapshot: Vec<ChatMessage>,
 }
 
+fn ensure_session_persisted(
+	store: &Mutex<CoachStore>,
+	inner: &Mutex<OrchestratorState>,
+	session_id: SessionId,
+	profile: &LearnerProfile,
+) -> Result<(), roarel_storage::StorageError> {
+	store
+		.lock()
+		.unwrap()
+		.ensure_session_exists(session_id, profile, now_epoch_ms())?;
+	let mut st = inner.lock().unwrap();
+	if st.session_id == session_id {
+		st.session_persisted = true;
+	}
+	Ok(())
+}
+
 fn turns_to_chat_history(turns: &[TurnRecord]) -> Vec<ChatMessage> {
 	turns
 		.iter()
@@ -2353,6 +2394,7 @@ async fn commit_user_turn_and_reply(
 	};
 
 	let pending_card = CoachDiagnosis::pending(payload.turn_id, payload.transcript.clone());
+	let _ = ensure_session_persisted(&ctx.store, &ctx.inner, ctx.session_id, &ctx.profile);
 	{
 		let db = ctx.store.lock().unwrap();
 		let _ = db.insert_turn(&user_turn);
@@ -2611,6 +2653,7 @@ async fn run_fast_tutor_reply(
 		duration_ms: Millis(0),
 		created_at_epoch_ms: now_epoch_ms(),
 	};
+	let _ = ensure_session_persisted(&store, &inner, session_id, &profile);
 	let _ = store.lock().unwrap().insert_turn(&assistant_turn);
 	let _ = ui_tx.send(PipelineEvent::AssistantTurnCompleted(assistant_turn));
 	let _ = ui_tx.send(PipelineEvent::TurnStateChanged(TurnState::Idle));

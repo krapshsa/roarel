@@ -205,6 +205,21 @@ impl CoachStore {
 		Ok(())
 	}
 
+	pub fn ensure_session_exists(
+		&self,
+		session_id: SessionId,
+		profile: &LearnerProfile,
+		created_at_ms: i64,
+	) -> Result<(), StorageError> {
+		let profile_json = serde_json::to_string(profile)?;
+		self.conn.execute(
+			"INSERT OR IGNORE INTO sessions (id, profile_json, active_review_item_ids_json, created_at_ms)
+			 VALUES (?1, ?2, '[]', ?3)",
+			params![session_id.as_str(), profile_json, created_at_ms],
+		)?;
+		Ok(())
+	}
+
 	pub fn latest_session(&self) -> Result<Option<(SessionId, LearnerProfile)>, StorageError> {
 		let row = self
 			.conn
@@ -256,7 +271,27 @@ impl CoachStore {
 	}
 
 	pub fn list_sessions(&self, limit: usize) -> Result<Vec<SessionSummary>, StorageError> {
-		let mut stmt = self.conn.prepare(
+		self.query_sessions(false, limit)
+	}
+
+	pub fn list_non_empty_sessions(
+		&self,
+		limit: usize,
+	) -> Result<Vec<SessionSummary>, StorageError> {
+		self.query_sessions(true, limit)
+	}
+
+	fn query_sessions(
+		&self,
+		only_non_empty: bool,
+		limit: usize,
+	) -> Result<Vec<SessionSummary>, StorageError> {
+		let where_clause = if only_non_empty {
+			"WHERE EXISTS (SELECT 1 FROM turns t WHERE t.session_id = s.id)"
+		} else {
+			""
+		};
+		let sql = format!(
 			"SELECT s.id, s.created_at_ms, s.profile_json,
 			        (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id),
 			        COALESCE((SELECT t2.fast_transcript FROM turns t2 WHERE t2.session_id = s.id ORDER BY t2.seq DESC LIMIT 1), ''),
@@ -267,9 +302,11 @@ impl CoachStore {
 			            ''
 			        )
 			 FROM sessions s
+			 {where_clause}
 			 ORDER BY s.created_at_ms DESC
-			 LIMIT ?1",
-		)?;
+			 LIMIT ?1"
+		);
+		let mut stmt = self.conn.prepare(&sql)?;
 		let rows = stmt.query_map(params![limit as i64], |r| {
 			Ok((
 				r.get::<_, String>(0)?,
@@ -343,6 +380,16 @@ impl CoachStore {
 		self.conn
 			.execute("DELETE FROM sessions WHERE id != ?1", params![&keep_sid])?;
 		Ok(deleted)
+	}
+
+	pub fn delete_empty_sessions(&self) -> Result<usize, StorageError> {
+		let affected = self.conn.execute(
+			"DELETE FROM sessions
+			 WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.session_id = sessions.id)
+			   AND NOT EXISTS (SELECT 1 FROM review_items r WHERE r.session_id = sessions.id)",
+			[],
+		)?;
+		Ok(affected)
 	}
 
 	pub fn insert_turn(&self, turn: &TurnRecord) -> Result<(), StorageError> {
@@ -1356,5 +1403,111 @@ mod tests {
 		assert_eq!(recent[0].key, "fact:role");
 		assert_eq!(recent[0].summary, "Works as a systems engineer");
 		assert_eq!(recent[1].key, "island:intro");
+	}
+
+	#[test]
+	fn ensure_session_exists_is_idempotent() {
+		let store = CoachStore::open_in_memory().unwrap();
+		let sid = SessionId::new_v7();
+		let first_profile = LearnerProfile {
+			scenario: "First scenario".to_string(),
+			..Default::default()
+		};
+		let second_profile = LearnerProfile {
+			scenario: "Second scenario".to_string(),
+			..Default::default()
+		};
+
+		store
+			.ensure_session_exists(sid, &first_profile, 1_000)
+			.unwrap();
+		store
+			.ensure_session_exists(sid, &second_profile, 2_000)
+			.unwrap();
+
+		let loaded = store.get_session_profile(sid).unwrap().unwrap();
+		assert_eq!(loaded.scenario, "First scenario");
+		assert_eq!(store.list_sessions(10).unwrap().len(), 1);
+	}
+
+	#[test]
+	fn delete_empty_sessions_preserves_sessions_with_turns_or_review_items() {
+		let store = CoachStore::open_in_memory().unwrap();
+		let s_empty = SessionId::new_v7();
+		let s_with_turn = SessionId::new_v7();
+		let s_with_review = SessionId::new_v7();
+		for (sid, ts) in [
+			(s_empty, 1_000),
+			(s_with_turn, 2_000),
+			(s_with_review, 3_000),
+		] {
+			store
+				.create_session(sid, &LearnerProfile::default(), &[], ts)
+				.unwrap();
+		}
+
+		store
+			.insert_turn(&TurnRecord {
+				turn_id: TurnId::new_v7(),
+				session_id: s_with_turn,
+				seq: 1,
+				role: TurnRole::User,
+				fast_transcript: "Hello coach".into(),
+				audio_rel_path: None,
+				duration_ms: Millis(1_000),
+				created_at_epoch_ms: 2_100,
+			})
+			.unwrap();
+
+		let review = make_review_item(Some(s_with_review), "island:intro", 3_100, &["intro"]);
+		store.upsert_review_item(&review).unwrap();
+
+		let deleted = store.delete_empty_sessions().unwrap();
+		assert_eq!(deleted, 1);
+		assert!(store.get_session_profile(s_empty).unwrap().is_none());
+		assert!(store.get_session_profile(s_with_turn).unwrap().is_some());
+		assert!(store.get_session_profile(s_with_review).unwrap().is_some());
+		assert_eq!(store.delete_empty_sessions().unwrap(), 0);
+	}
+
+	#[test]
+	fn list_non_empty_sessions_excludes_zero_turn_sessions() {
+		let store = CoachStore::open_in_memory().unwrap();
+		let s_empty = SessionId::new_v7();
+		let s_review_only = SessionId::new_v7();
+		let s_with_turn = SessionId::new_v7();
+		for (sid, ts) in [
+			(s_empty, 1_000),
+			(s_review_only, 2_000),
+			(s_with_turn, 3_000),
+		] {
+			store
+				.create_session(sid, &LearnerProfile::default(), &[], ts)
+				.unwrap();
+		}
+
+		let review = make_review_item(Some(s_review_only), "island:only", 2_100, &["only"]);
+		store.upsert_review_item(&review).unwrap();
+
+		store
+			.insert_turn(&TurnRecord {
+				turn_id: TurnId::new_v7(),
+				session_id: s_with_turn,
+				seq: 1,
+				role: TurnRole::User,
+				fast_transcript: "Real conversation turn".into(),
+				audio_rel_path: None,
+				duration_ms: Millis(1_200),
+				created_at_epoch_ms: 3_100,
+			})
+			.unwrap();
+
+		assert_eq!(store.list_sessions(10).unwrap().len(), 3);
+		let non_empty = store.list_non_empty_sessions(10).unwrap();
+		assert_eq!(non_empty.len(), 1);
+		assert_eq!(non_empty[0].session_id, s_with_turn);
+		assert_eq!(non_empty[0].turn_count, 1);
+		assert_eq!(non_empty[0].user_turn_count, 1);
+		assert_eq!(non_empty[0].first_turn_preview, "Real conversation turn");
 	}
 }
