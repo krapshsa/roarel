@@ -6,5 +6,6 @@
 *.db-shm
 *.db-wal
 *.wav
+!crates/roarel-providers/assets/voices/*.wav
 .DS_Store
 Thumbs.db
