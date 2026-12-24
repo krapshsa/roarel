@@ -26,11 +26,12 @@ use roarel_domain::prosody::{
 };
 use roarel_domain::turn_fsm::{TurnAction, TurnControlMode, TurnEvent, TurnState, transition};
 use roarel_providers::assets::{
-	BootstrapInventory, BootstrapOutcome, BootstrapPhase, BootstrapProgress, GROUP_ADDON_QWEN3_TTS,
-	MirrorPreference, download_selected_assets, inspect_bootstrap_inventory,
+	BootstrapInventory, BootstrapOutcome, BootstrapPhase, BootstrapProgress, MirrorPreference,
+	download_core_assets, inspect_bootstrap_inventory,
 };
 use roarel_providers::g2p_en::{find_first_clause_boundary, find_safe_sentence_boundary};
 use roarel_providers::llama_server::LlamaServerGuard;
+use roarel_providers::llama_tts::EMBEDDED_WARMUP_WAV;
 use roarel_providers::registry::{
 	InstalledRuntimeInfo, ProviderBundle, inspect_installed_runtime,
 };
@@ -350,12 +351,21 @@ impl CoachOrchestrator {
 			let built = tokio::task::spawn_blocking(move || {
 				let previous = prov_for_drop.write().unwrap().take();
 				drop(previous);
+				let custom_warmup_wav = cfg_for_block
+					.active_profile()
+					.tts_speaker_us_wav
+					.as_deref()
+					.map(|rel| cfg_for_block.resolve_rel(rel))
+					.filter(|p| p.exists())
+					.and_then(|p| std::fs::read(p).ok())
+					.filter(|b| b.len() >= 44);
 				ProviderBundle::build_from_config(&cfg_for_block)
+					.map(|bundle| (bundle, custom_warmup_wav))
 			})
 			.await;
 
 			match built {
-				Ok(Ok(bundle)) => {
+				Ok(Ok((bundle, custom_warmup_wav))) => {
 					let bundle = Arc::new(bundle);
 					let llama_url = bundle
 						.llama_guard
@@ -363,12 +373,6 @@ impl CoachOrchestrator {
 						.map(|g| g.base_url().to_string());
 					let tts_url = bundle.tts_base_url();
 					let bundle_for_tts = Arc::clone(&bundle);
-					let sample_wav = cfg_bg
-						.active_profile()
-						.tts_speaker_us_wav
-						.as_deref()
-						.map(|rel| cfg_bg.resolve_rel(rel))
-						.filter(|p| p.exists());
 					let native_audio = bundle.llm.supports_native_audio();
 					*prov_bg.write().unwrap() = Some(bundle);
 
@@ -384,12 +388,16 @@ impl CoachOrchestrator {
 								"Vulkan GPU 已載入，正在預熱 Gemma 4 與 Qwen3-TTS 著色器（避免首句卡頓）..."
 									.into(),
 							));
-							let wav_ref = if native_audio {
-								sample_wav.as_deref()
+							let wav_bytes = if native_audio {
+								Some(
+									custom_warmup_wav
+										.as_deref()
+										.unwrap_or(EMBEDDED_WARMUP_WAV),
+								)
 							} else {
 								None
 							};
-							let _ = LlamaServerGuard::warmup_llm_url(&url, wav_ref).await;
+							let _ = LlamaServerGuard::warmup_llm_url(&url, wav_bytes).await;
 							Ok::<(), roarel_providers::ProviderError>(())
 						};
 						let bundle_tts_warm = Arc::clone(&bundle_for_tts);
@@ -402,20 +410,59 @@ impl CoachOrchestrator {
 						};
 						let (llm_res, tts_res) =
 							tokio::join!(llm_wait_and_warm, tts_wait_and_warm);
-						if tts_res.is_err() {
-							bundle_for_tts.shutdown_tts_server();
-						}
+						let mut tts_used_cpu_fallback = false;
+						let tts_ready = if tts_res.is_ok() {
+							true
+						} else {
+							let _ = ui_bg.send(PipelineEvent::EnginesLoading(
+								"Qwen3-TTS Vulkan 預熱失敗，自動切換為 CPU 模式重啟 Qwen3-TTS..."
+									.into(),
+							));
+							let bundle_cpu = Arc::clone(&bundle_for_tts);
+							let cfg_cpu = Arc::clone(&cfg_bg);
+							let respawned = tokio::task::spawn_blocking(move || {
+								bundle_cpu.respawn_tts_server_cpu(&cfg_cpu)
+							})
+							.await;
+							match respawned {
+								Ok(Ok(cpu_url)) => {
+									let cpu_ok = async {
+										LlamaServerGuard::poll_health_url(&cpu_url, 60).await?;
+										bundle_for_tts.tts.warmup().await?;
+										Ok::<(), roarel_providers::ProviderError>(())
+									}
+									.await
+									.is_ok();
+									if cpu_ok {
+										tts_used_cpu_fallback = true;
+										true
+									} else {
+										bundle_for_tts.shutdown_tts_server();
+										false
+									}
+								}
+								_ => {
+									bundle_for_tts.shutdown_tts_server();
+									false
+								}
+							}
+						};
 						match llm_res {
 							Ok(()) => {
 								let _ = ui_bg.send(PipelineEvent::EnginesReady);
-								let msg = if tts_res.is_ok() {
+								let msg = if tts_ready && !tts_used_cpu_fallback {
 									format!(
 										"全部離線引擎預熱完成 ({})。按 [Space] 開始說話。",
 										info.active_summary
 									)
+								} else if tts_used_cpu_fallback {
+									format!(
+										"離線 LLM 已預熱就緒，Qwen3-TTS 改用 CPU 模式運作 ({})。按 [Space] 開始說話。",
+										info.active_summary
+									)
 								} else {
 									format!(
-										"離線 LLM 已預熱就緒，語音改用 Kokoro CPU 備援 ({})。",
+										"離線 LLM 已預熱就緒，但 Qwen3-TTS 啟動失敗 ({})。",
 										info.active_summary
 									)
 								};
@@ -447,11 +494,7 @@ impl CoachOrchestrator {
 		inspect_bootstrap_inventory(&self.config)
 	}
 
-	pub fn start_asset_download(
-		&self,
-		mirror: MirrorPreference,
-		include_optional_ids: Vec<String>,
-	) {
+	pub fn start_asset_download(&self, mirror: MirrorPreference) {
 		let cancel = {
 			let mut guard = self.download_cancel.lock().unwrap();
 			if guard.is_some() {
@@ -467,23 +510,16 @@ impl CoachOrchestrator {
 		let cancel_slot = Arc::clone(&self.download_cancel);
 		let providers = Arc::clone(&self.providers);
 		let engine_loading = Arc::clone(&self.engine_loading);
-		let inner = Arc::clone(&self.inner);
 		let rt_handle = self.rt.handle().clone();
 
 		std::thread::spawn(move || {
 			let _clear_guard = DownloadCancelGuard(cancel_slot);
 			let mut last_progress: Option<BootstrapProgress> = None;
 
-			let result = download_selected_assets(
-				&cfg,
-				mirror,
-				&include_optional_ids,
-				cancel,
-				|prog| {
-					last_progress = Some(prog.clone());
-					let _ = ui_tx.send(PipelineEvent::BootstrapProgress(Box::new(prog)));
-				},
-			);
+			let result = download_core_assets(&cfg, mirror, cancel, |prog| {
+				last_progress = Some(prog.clone());
+				let _ = ui_tx.send(PipelineEvent::BootstrapProgress(Box::new(prog)));
+			});
 
 			match result {
 				Ok(BootstrapOutcome::Completed { .. }) => {
@@ -491,26 +527,14 @@ impl CoachOrchestrator {
 					let _ = ui_tx.send(PipelineEvent::BootstrapCompleted(Box::new(
 						inventory.clone(),
 					)));
-					if !inventory.needs_core_setup {
-						let already_ready = providers.read().unwrap().is_some();
-						let installed_qwen = include_optional_ids
-							.iter()
-							.any(|id| id == GROUP_ADDON_QWEN3_TTS);
-						let is_idle = inner.lock().unwrap().turn_state == TurnState::Idle;
-						if !already_ready || (installed_qwen && is_idle) {
-							Self::spawn_engine_load(
-								&rt_handle,
-								cfg,
-								providers,
-								engine_loading,
-								ui_tx,
-							);
-						} else if installed_qwen {
-							let _ = ui_tx.send(PipelineEvent::StatusMessage(
-								"Qwen3-TTS installed. Reload engines in Settings when idle to activate it."
-									.into(),
-							));
-						}
+					if !inventory.needs_core_setup && providers.read().unwrap().is_none() {
+						Self::spawn_engine_load(
+							&rt_handle,
+							cfg,
+							providers,
+							engine_loading,
+							ui_tx,
+						);
 					}
 				}
 				Ok(BootstrapOutcome::Paused {
@@ -1230,11 +1254,6 @@ impl CoachOrchestrator {
 			st.reference_tts_running = true;
 			(playback_gen, cancel, st.profile.clone())
 		};
-		let use_word_tts = rate_override.is_some_and(|r| (r - 1.0).abs() > 0.08)
-			|| voice_id_override
-				.as_deref()
-				.is_some_and(|v| !v.trim().starts_with("qwen3_"))
-			|| text.split_whitespace().count() <= 2;
 		if let Some(rate) = rate_override {
 			profile.speech_rate = rate.clamp(0.55, 1.5);
 		}
@@ -1260,12 +1279,8 @@ impl CoachOrchestrator {
 					audio_play.enqueue_playback(&chunk.samples_f32, chunk.sample_rate.0);
 				}
 			});
-			let tts_engine = if use_word_tts {
-				&providers.word_tts
-			} else {
-				&providers.tts
-			};
-			let res = tts_engine
+			let res = providers
+				.tts
 				.synthesize_stream(&text, &profile, tx, cancel.clone())
 				.await;
 			let _ = player.await;
@@ -2878,7 +2893,7 @@ async fn build_material_card_from_path(
 			let ffmpeg = config.ffmpeg_path();
 			if !ffmpeg.exists() {
 				return Err(format!(
-					"FFmpeg is not installed at {}. Install the optional FFmpeg toolkit in Settings to import .{ext} files, or convert to .wav first.",
+					"FFmpeg is not installed at {}. Download missing assets in Settings to import .{ext} files, or convert to .wav first.",
 					ffmpeg.display()
 				));
 			}

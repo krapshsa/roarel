@@ -34,11 +34,12 @@ use roarel_domain::models::{
 use roarel_domain::prosody::ShadowingOverlay;
 use roarel_domain::turn_fsm::TurnState;
 use roarel_providers::assets::{
-	AssetGroupId, AssetGroupStatus, AssetInstallState, AssetTier, BootstrapInventory,
-	BootstrapPhase, BootstrapProgress, GroupProgressStatus, MirrorPreference, format_bytes_human,
-	format_eta_human,
+	AssetGroupStatus, AssetInstallState, BootstrapInventory, BootstrapPhase, BootstrapProgress,
+	GroupProgressStatus, MirrorPreference, format_bytes_human, format_eta_human,
 };
-use roarel_providers::kokoro_tts::{KOKORO_VOICE_PRESETS, hvpt_voice_ids_for_accent};
+use roarel_providers::llama_tts::{
+	QWEN3_VOICE_PRESETS, hvpt_voice_ids_for_accent, normalize_qwen3_voice_id,
+};
 use roarel_providers::registry::InstalledRuntimeInfo;
 use gpui::{
 	AnyElement, Context, FocusHandle, FontWeight, Hsla, Image, ImageFormat, KeyDownEvent,
@@ -428,7 +429,6 @@ pub struct SpeakingCoachView {
 	bootstrap_inventory: BootstrapInventory,
 	bootstrap_state: BootstrapUiState,
 	bootstrap_mirror: MirrorPreference,
-	selected_optional_addons: HashSet<AssetGroupId>,
 	audio_hw_label: SharedString,
 	app_update: AppUpdateState,
 	update_tx: mpsc::Sender<UpdateEvent>,
@@ -620,7 +620,6 @@ impl SpeakingCoachView {
 			bootstrap_inventory,
 			bootstrap_state: initial_bootstrap_state,
 			bootstrap_mirror: MirrorPreference::Auto,
-			selected_optional_addons: HashSet::new(),
 			audio_hw_label: SharedString::from(if has_audio_hw {
 				s.sidebar_audio_ready
 			} else {
@@ -652,14 +651,13 @@ impl SpeakingCoachView {
 	}
 
 	fn current_voice_index(&self) -> usize {
-		if let Some(vid) = self.settings.voice_id.as_deref()
-			&& let Some(idx) = KOKORO_VOICE_PRESETS.iter().position(|(id, _, _)| *id == vid)
-		{
-			return idx;
-		}
-		KOKORO_VOICE_PRESETS
+		let normalized = normalize_qwen3_voice_id(
+			self.settings.voice_id.as_deref(),
+			self.settings.target_accent,
+		);
+		QWEN3_VOICE_PRESETS
 			.iter()
-			.position(|(_, _, acc)| *acc == self.settings.target_accent)
+			.position(|(id, _, _)| *id == normalized)
 			.unwrap_or(0)
 	}
 
@@ -872,16 +870,16 @@ impl SpeakingCoachView {
 
 	fn set_target_accent(&mut self, accent: TargetAccent, cx: &mut Context<Self>) {
 		self.settings.target_accent = accent;
-		let current_matches = self
-			.settings
-			.voice_id
-			.as_deref()
-			.and_then(|vid| KOKORO_VOICE_PRESETS.iter().find(|(id, _, _)| *id == vid))
+		let normalized = normalize_qwen3_voice_id(self.settings.voice_id.as_deref(), accent);
+		let current_matches = QWEN3_VOICE_PRESETS
+			.iter()
+			.find(|(id, _, _)| *id == normalized)
 			.is_some_and(|(_, _, acc)| *acc == accent);
-		if !current_matches
-			&& let Some((default_id, _, _)) = KOKORO_VOICE_PRESETS
-				.iter()
-				.find(|(_, _, acc)| *acc == accent)
+		if current_matches {
+			self.settings.voice_id = Some(normalized.to_string());
+		} else if let Some((default_id, _, _)) = QWEN3_VOICE_PRESETS
+			.iter()
+			.find(|(_, _, acc)| *acc == accent)
 		{
 			self.settings.voice_id = Some((*default_id).to_string());
 		}
@@ -974,32 +972,10 @@ impl SpeakingCoachView {
 		cx.notify();
 	}
 
-	fn toggle_optional_addon(&mut self, group_id: AssetGroupId, cx: &mut Context<Self>) {
+	fn start_bootstrap_download(&mut self, cx: &mut Context<Self>) {
 		if self.bootstrap_state.is_downloading() {
 			return;
 		}
-		if self.selected_optional_addons.contains(group_id) {
-			self.selected_optional_addons.remove(group_id);
-		} else {
-			self.selected_optional_addons.insert(group_id);
-		}
-		cx.notify();
-	}
-
-	fn start_bootstrap_download(
-		&mut self,
-		optional_override: Option<Vec<String>>,
-		cx: &mut Context<Self>,
-	) {
-		if self.bootstrap_state.is_downloading() {
-			return;
-		}
-		let include_optional_ids = optional_override.unwrap_or_else(|| {
-			self.selected_optional_addons
-				.iter()
-				.map(|id| (*id).to_string())
-				.collect()
-		});
 		let total_est = self.bootstrap_inventory.core_estimated_bytes;
 		let done_est = self.bootstrap_inventory.core_installed_bytes
 			+ self.bootstrap_inventory.core_partial_bytes;
@@ -1021,7 +997,7 @@ impl SpeakingCoachView {
 			message: self.strings().setup_phase_probing.to_string(),
 		});
 		self.orchestrator
-			.start_asset_download(self.bootstrap_mirror, include_optional_ids);
+			.start_asset_download(self.bootstrap_mirror);
 		cx.notify();
 	}
 
@@ -6358,7 +6334,7 @@ impl SpeakingCoachView {
 									ButtonVariant::Primary,
 									!is_downloading,
 									cx.listener(|view, _, _, cx| {
-										view.start_bootstrap_download(Some(Vec::new()), cx);
+										view.start_bootstrap_download(cx);
 									}),
 								))
 								.child(action_button(
@@ -6424,126 +6400,6 @@ impl SpeakingCoachView {
 						.into_any_element()
 				};
 
-				let mut addons_list = div().flex().flex_col().gap(px(6.0));
-				for group in self
-					.bootstrap_inventory
-					.groups
-					.iter()
-					.filter(|g| g.tier == AssetTier::OptionalAddon)
-				{
-					let group_id = group.id;
-					let is_installed = group.state == AssetInstallState::Installed;
-					let is_this_downloading = match &self.bootstrap_state {
-						BootstrapUiState::Downloading(prog) => {
-							prog.current_group_id == Some(group_id)
-								|| prog.groups.iter().any(|gp| {
-									gp.id == group_id
-										&& matches!(
-											gp.status,
-											GroupProgressStatus::Downloading
-												| GroupProgressStatus::Extracting
-										)
-								})
-						}
-						_ => false,
-					};
-					let size_label = if is_installed && group.installed_bytes > 0 {
-						format_bytes_human(group.installed_bytes)
-					} else {
-						format_bytes_human(group.estimated_bytes)
-					};
-					let action_el: AnyElement = if is_installed {
-						status_pill(s.setup_status_installed, StatusTone::Good, true)
-							.into_any_element()
-					} else if is_this_downloading {
-						action_button(
-							SharedString::from(format!("settings-addon-pause-{group_id}")),
-							s.setup_pause_btn,
-							ButtonVariant::Tinted(StatusTone::Warn),
-							true,
-							cx.listener(|view, _, _, cx| view.pause_bootstrap_download(cx)),
-						)
-						.into_any_element()
-					} else {
-						let btn_label = if group.state == AssetInstallState::Partial {
-							s.setup_resume_btn
-						} else {
-							s.setup_install_addon_btn
-						};
-						action_button(
-							SharedString::from(format!("settings-addon-install-{group_id}")),
-							btn_label,
-							ButtonVariant::Tonal,
-							!is_downloading,
-							cx.listener(move |view, _, _, cx| {
-								view.start_bootstrap_download(
-									Some(vec![group_id.to_string()]),
-									cx,
-								);
-							}),
-						)
-						.into_any_element()
-					};
-					addons_list = addons_list.child(
-						div()
-							.w_full()
-							.px_3()
-							.py_2()
-							.rounded(px(8.0))
-							.bg(theme::bg_elevated())
-							.border_1()
-							.border_color(theme::border_subtle())
-							.flex()
-							.items_center()
-							.justify_between()
-							.gap_3()
-							.child(
-								div()
-									.flex_1()
-									.min_w(px(0.0))
-									.flex()
-									.flex_col()
-									.gap(px(2.0))
-									.child(
-										div()
-											.flex()
-											.items_center()
-											.gap_2()
-											.child(
-												div()
-													.text_xs()
-													.font_weight(FontWeight::MEDIUM)
-													.text_color(theme::text_primary())
-													.child(group.display_name),
-											)
-											.child(
-												div()
-													.text_xs()
-													.text_color(theme::text_muted())
-													.child(size_label),
-											),
-									)
-									.child(
-										div()
-											.text_xs()
-											.text_color(theme::text_muted())
-											.child(group.description),
-									),
-							)
-							.child(
-								div()
-									.flex_shrink_0()
-									.flex()
-									.items_center()
-									.gap_2()
-									.when(!is_installed, |el| {
-										el.child(self.render_bootstrap_group_status_pill(group))
-									})
-									.child(action_el),
-							),
-					);
-				}
-
 				content = content
 					.child(
 						settings_card()
@@ -6564,15 +6420,6 @@ impl SpeakingCoachView {
 							.when(show_settings_progress, |el| {
 								el.child(self.render_bootstrap_progress_panel("settings", cx))
 							})
-							.child(
-								div()
-									.pt_1()
-									.text_xs()
-									.font_weight(FontWeight::SEMIBOLD)
-									.text_color(theme::text_secondary())
-									.child(s.setup_settings_addons_label),
-							)
-							.child(addons_list)
 							.child(
 								div()
 									.pt_2()
@@ -6643,7 +6490,7 @@ impl SpeakingCoachView {
 
 				let mut us_voices_row = div().flex().flex_wrap().items_center().gap_2();
 				let mut uk_voices_row = div().flex().flex_wrap().items_center().gap_2();
-				for (vi, &(vid, vlabel, vaccent)) in KOKORO_VOICE_PRESETS.iter().enumerate() {
+				for (vi, &(vid, vlabel, vaccent)) in QWEN3_VOICE_PRESETS.iter().enumerate() {
 					let pill = option_pill(
 						SharedString::from(format!("settings-voice-{vid}")),
 						vlabel,
@@ -10169,21 +10016,7 @@ impl SpeakingCoachView {
 
 		match &self.bootstrap_state {
 			BootstrapUiState::NeedsSetup => {
-				let selected_opt_bytes: u64 = self
-					.bootstrap_inventory
-					.groups
-					.iter()
-					.filter(|g| {
-						g.tier == AssetTier::OptionalAddon
-							&& g.state != AssetInstallState::Installed
-							&& self.selected_optional_addons.contains(g.id)
-					})
-					.map(|g| g.estimated_bytes.saturating_sub(g.partial_bytes))
-					.sum();
-				let total_remaining = self
-					.bootstrap_inventory
-					.core_missing_estimated_bytes
-					.saturating_add(selected_opt_bytes);
+				let total_remaining = self.bootstrap_inventory.core_missing_estimated_bytes;
 				let partial_human = if self.bootstrap_inventory.core_partial_bytes > 0 {
 					Some(format_bytes_human(self.bootstrap_inventory.core_partial_bytes))
 				} else {
@@ -10217,7 +10050,7 @@ impl SpeakingCoachView {
 								ButtonVariant::Primary,
 								true,
 								cx.listener(|view, _, _, cx| {
-									view.start_bootstrap_download(None, cx);
+									view.start_bootstrap_download(cx);
 								}),
 							))
 							.child(action_button(
@@ -10272,7 +10105,7 @@ impl SpeakingCoachView {
 								ButtonVariant::Primary,
 								true,
 								cx.listener(|view, _, _, cx| {
-									view.start_bootstrap_download(None, cx);
+									view.start_bootstrap_download(cx);
 								}),
 							))
 							.child(action_button(
@@ -10314,7 +10147,7 @@ impl SpeakingCoachView {
 								ButtonVariant::Primary,
 								true,
 								cx.listener(|view, _, _, cx| {
-									view.start_bootstrap_download(None, cx);
+									view.start_bootstrap_download(cx);
 								}),
 							))
 							.child(action_button(
@@ -10337,7 +10170,6 @@ impl SpeakingCoachView {
 	fn render_setup_page(&self, cx: &mut Context<Self>) -> AnyElement {
 		let locale = self.locale();
 		let s = self.strings();
-		let is_downloading = self.bootstrap_state.is_downloading();
 
 		let mut lang_pills = div().flex().flex_wrap().items_center().gap_2();
 		for loc in UiLocale::ALL {
@@ -10405,12 +10237,7 @@ impl SpeakingCoachView {
 		};
 
 		let mut core_rows = div().flex().flex_col().gap(px(8.0));
-		for group in self
-			.bootstrap_inventory
-			.groups
-			.iter()
-			.filter(|g| g.tier.is_core())
-		{
+		for group in &self.bootstrap_inventory.groups {
 			let size_text = if group.state == AssetInstallState::Installed && group.installed_bytes > 0
 			{
 				format_bytes_human(group.installed_bytes)
@@ -10468,117 +10295,6 @@ impl SpeakingCoachView {
 			);
 		}
 
-		let mut optional_rows = div().flex().flex_col().gap(px(8.0));
-		for group in self
-			.bootstrap_inventory
-			.groups
-			.iter()
-			.filter(|g| g.tier == AssetTier::OptionalAddon)
-		{
-			let group_id = group.id;
-			let is_installed = group.state == AssetInstallState::Installed;
-			let checked = is_installed || self.selected_optional_addons.contains(group_id);
-			let clickable = !is_downloading && !is_installed;
-			let size_text = if is_installed && group.installed_bytes > 0 {
-				format_bytes_human(group.installed_bytes)
-			} else {
-				format_bytes_human(group.estimated_bytes)
-			};
-			let checkbox = div()
-				.w(px(18.0))
-				.h(px(18.0))
-				.rounded(px(5.0))
-				.border_1()
-				.flex()
-				.items_center()
-				.justify_center()
-				.flex_shrink_0()
-				.text_xs()
-				.font_weight(FontWeight::BOLD)
-				.when(checked, |el| {
-					el.bg(theme::primary())
-						.border_color(theme::primary())
-						.text_color(theme::on_primary())
-						.child("✓")
-				})
-				.when(!checked, |el| {
-					el.bg(theme::bg_elevated())
-						.border_color(theme::border_strong())
-				});
-
-			optional_rows = optional_rows.child(
-				div()
-					.id(SharedString::from(format!("setup-addon-{group_id}")))
-					.w_full()
-					.px_3()
-					.py(px(10.0))
-					.rounded_lg()
-					.bg(theme::bg_card())
-					.border_1()
-					.border_color(if checked && !is_installed {
-						theme::primary_container_border()
-					} else {
-						theme::border_subtle()
-					})
-					.flex()
-					.items_center()
-					.justify_between()
-					.gap_3()
-					.when(clickable, |el| {
-						el.cursor_pointer()
-							.hover(|st| st.bg(theme::bg_hover()))
-							.on_click(cx.listener(move |view, _, _, cx| {
-								view.toggle_optional_addon(group_id, cx);
-							}))
-					})
-					.when(!clickable && !is_installed, |el| el.opacity(0.6))
-					.child(
-						div()
-							.flex_1()
-							.min_w(px(0.0))
-							.flex()
-							.items_center()
-							.gap_3()
-							.child(checkbox)
-							.child(
-								div()
-									.flex_1()
-									.min_w(px(0.0))
-									.flex()
-									.flex_col()
-									.gap(px(2.0))
-									.child(
-										div()
-											.text_sm()
-											.font_weight(FontWeight::MEDIUM)
-											.text_color(theme::text_primary())
-											.child(group.display_name),
-									)
-									.child(
-										div()
-											.text_xs()
-											.text_color(theme::text_muted())
-											.child(group.description),
-									),
-							),
-					)
-					.child(
-						div()
-							.flex_shrink_0()
-							.flex()
-							.items_center()
-							.gap_2()
-							.child(
-								div()
-									.text_xs()
-									.text_color(theme::text_muted())
-									.child(size_text),
-							)
-							.child(self.render_bootstrap_group_status_pill(group)),
-					),
-			);
-		}
-
 		div()
 			.id("setup-page-scroll")
 			.flex_1()
@@ -10605,17 +10321,6 @@ impl SpeakingCoachView {
 						setup_card()
 							.child(section_label(s.setup_core_section))
 							.child(core_rows),
-					)
-					.child(
-						setup_card()
-							.child(section_label(s.setup_optional_section))
-							.child(
-								div()
-									.text_xs()
-									.text_color(theme::text_muted())
-									.child(s.setup_optional_hint),
-							)
-							.child(optional_rows),
 					),
 			)
 			.into_any_element()
