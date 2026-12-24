@@ -1,8 +1,7 @@
 use crate::ProviderError;
-use crate::assets::{COHERE_REQUIRED_FILES, KOKORO_REQUIRED_FILES};
+use crate::assets::COHERE_REQUIRED_FILES;
 use crate::cohere_asr::CohereTranscribeAsr;
 use crate::g2p_en::EnglishLexicon;
-use crate::kokoro_tts::KokoroOnnxTts;
 use crate::llama_server::{LlamaServerConfig, LlamaServerGuard, LlamaServerLlm};
 use crate::llama_tts::{LlamaServerTts, SpeakerRef};
 use crate::mms_pronunciation::MmsPronunciationScorer;
@@ -18,8 +17,7 @@ use crate::traits::{
 	AsrProvider, LlmProvider, PitchProvider, PronunciationProvider, TtsProvider,
 	TurnDetectorProvider, VadProvider,
 };
-use roarel_domain::config::{ResolvedConfig, TargetAccent};
-use roarel_domain::models::LearnerProfile;
+use roarel_domain::config::ResolvedConfig;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tracing::warn;
@@ -214,12 +212,12 @@ pub fn inspect_installed_runtime(cfg: &ResolvedConfig) -> InstalledRuntimeInfo {
 			installed: true,
 		},
 		InstalledAssetInfo {
-			role: "Optional · Media Toolkit".into(),
-			name: "FFmpeg (Portable · Non-WAV Media)".into(),
+			role: "Media Toolkit".into(),
+			name: "FFmpeg (Portable)".into(),
 			accelerator: if ff_ok {
 				"CPU".into()
 			} else {
-				"Optional".into()
+				"Not Installed".into()
 			},
 			size_bytes: ff_sz,
 			installed: ff_ok,
@@ -289,33 +287,13 @@ pub fn inspect_installed_runtime(cfg: &ResolvedConfig) -> InstalledRuntimeInfo {
 			],
 		);
 		models.push(InstalledAssetInfo {
-			role: if installed {
-				"Conversational TTS".into()
-			} else {
-				"Optional · Conversational TTS".into()
-			},
+			role: "Neural TTS (Qwen3-TTS)".into(),
 			name: format!("{tts_name} + Codec mmproj"),
 			accelerator: if installed {
 				format!("{tts_dev} (Streaming ICL)")
 			} else {
-				"Optional · Fallback: Kokoro".into()
+				"Not Installed".into()
 			},
-			size_bytes,
-			installed,
-		});
-	}
-
-	if let Some(kokoro_rel) = profile.tts_model_path.as_deref() {
-		let (installed, size_bytes) =
-			check_required_dir_files(&cfg.resolve_rel(kokoro_rel), KOKORO_REQUIRED_FILES);
-		models.push(InstalledAssetInfo {
-			role: if profile.tts_backend == "llama_server_tts" {
-				"Word & Drill TTS".into()
-			} else {
-				"Primary TTS".into()
-			},
-			name: "Kokoro-82M FP16 ONNX + 6 Voices".into(),
-			accelerator: "ONNX CPU".into(),
 			size_bytes,
 			installed,
 		});
@@ -410,12 +388,73 @@ pub struct ProviderBundle {
 	pub asr: Arc<dyn AsrProvider>,
 	pub llm: Arc<dyn LlmProvider>,
 	pub tts: Arc<dyn TtsProvider>,
-	pub word_tts: Arc<dyn TtsProvider>,
 	pub pitch: Arc<dyn PitchProvider>,
 	pub pronunciation: Arc<dyn PronunciationProvider>,
 	pub lexicon: Arc<EnglishLexicon>,
 	pub llama_guard: Option<LlamaServerGuard>,
 	pub tts_guard: Mutex<Option<LlamaServerGuard>>,
+}
+
+fn build_qwen3_tts_server_config(
+	cfg: &ResolvedConfig,
+	use_gpu: bool,
+) -> Result<LlamaServerConfig, ProviderError> {
+	let profile = cfg.active_profile();
+	let model_rel = profile.tts_server_model_path.as_deref().ok_or_else(|| {
+		ProviderError::MissingAsset {
+			path: "tts_server_model_path".into(),
+			hint: "Set tts_server_model_path in config.toml and download Qwen3-TTS weights."
+				.into(),
+		}
+	})?;
+	let mmproj_rel = profile
+		.tts_server_mmproj_path
+		.as_deref()
+		.filter(|s| !s.trim().is_empty())
+		.ok_or_else(|| ProviderError::MissingAsset {
+			path: "tts_server_mmproj_path".into(),
+			hint: "Set tts_server_mmproj_path in config.toml and download Qwen3-TTS mmproj."
+				.into(),
+		})?;
+	let model_path = cfg.resolve_rel(model_rel);
+	let mmproj_path = cfg.resolve_rel(mmproj_rel);
+	if !model_path.exists() {
+		return Err(ProviderError::MissingAsset {
+			path: model_path.display().to_string(),
+			hint: "Download Qwen3-TTS 1.7B GGUF weights via First-Run Setup or scripts/fetch-models.ps1."
+				.into(),
+		});
+	}
+	if !mmproj_path.exists() {
+		return Err(ProviderError::MissingAsset {
+			path: mmproj_path.display().to_string(),
+			hint: "Download Qwen3-TTS 1.7B codec mmproj GGUF via First-Run Setup or scripts/fetch-models.ps1."
+				.into(),
+		});
+	}
+	Ok(LlamaServerConfig {
+		bin_path: cfg.llama_server_path(),
+		model_path,
+		mmproj_path: Some(mmproj_path),
+		no_mmproj_offload: false,
+		device: if use_gpu {
+			profile
+				.tts_server_device
+				.clone()
+				.or_else(|| profile.llm_device.clone())
+		} else {
+			None
+		},
+		host: profile.llm_host.clone(),
+		port: profile.tts_server_port,
+		ctx_size: 2048,
+		gpu_layers: if use_gpu { profile.llm_gpu_layers } else { 0 },
+		kv_cache_quant: String::new(),
+		parallel_slots: Some(1),
+		flash_attn: false,
+		cache_reuse: None,
+		tts_lang: Some("en".to_string()),
+	})
 }
 
 impl ProviderBundle {
@@ -427,10 +466,20 @@ impl ProviderBundle {
 	}
 
 	pub fn shutdown_tts_server(&self) {
-		self.tts.disable_primary();
 		if let Ok(mut guard) = self.tts_guard.lock() {
 			guard.take();
 		}
+	}
+
+	pub fn respawn_tts_server_cpu(&self, cfg: &ResolvedConfig) -> Result<String, ProviderError> {
+		self.shutdown_tts_server();
+		let cpu_cfg = build_qwen3_tts_server_config(cfg, false)?;
+		let guard = LlamaServerGuard::spawn(&cpu_cfg)?;
+		let url = guard.base_url().to_string();
+		if let Ok(mut slot) = self.tts_guard.lock() {
+			*slot = Some(guard);
+		}
+		Ok(url)
 	}
 
 	pub fn build_from_config(cfg: &ResolvedConfig) -> Result<Self, ProviderError> {
@@ -483,51 +532,22 @@ impl ProviderBundle {
 
 		let mut early_tts_guard: Option<LlamaServerGuard> = None;
 		if profile.tts_backend == "llama_server_tts" {
-			let tts_model_path = profile
-				.tts_server_model_path
-				.as_deref()
-				.map(|rel| cfg.resolve_rel(rel));
-			let tts_mmproj_path = profile
-				.tts_server_mmproj_path
-				.as_deref()
-				.filter(|s| !s.trim().is_empty())
-				.map(|rel| cfg.resolve_rel(rel));
-			if let Some(model_path) = tts_model_path.filter(|p| p.exists()) {
-				let tts_cfg = LlamaServerConfig {
-					bin_path: cfg.llama_server_path(),
-					model_path,
-					mmproj_path: tts_mmproj_path,
-					no_mmproj_offload: false,
-					device: profile
-						.tts_server_device
-						.clone()
-						.or_else(|| profile.llm_device.clone()),
-					host: profile.llm_host.clone(),
-					port: profile.tts_server_port,
-					ctx_size: 2048,
-					gpu_layers: profile.llm_gpu_layers,
-					kv_cache_quant: String::new(),
-					parallel_slots: Some(1),
-					flash_attn: false,
-					cache_reuse: None,
-					tts_lang: Some("en".to_string()),
-				};
-				match LlamaServerGuard::spawn(&tts_cfg) {
-					Ok(guard) => {
-						early_tts_guard = Some(guard);
-					}
-					Err(err) => {
-						warn!(
-							error = %err,
-							"failed to spawn llama-server TTS; will fall back to Kokoro ONNX"
-						);
-					}
+			let gpu_cfg = build_qwen3_tts_server_config(cfg, true)?;
+			let guard = match LlamaServerGuard::spawn(&gpu_cfg) {
+				Ok(g) => g,
+				Err(err) => {
+					warn!(
+						error = %err,
+						"failed to spawn Vulkan Qwen3-TTS llama-server; retrying on CPU"
+					);
+					let cpu_cfg = build_qwen3_tts_server_config(cfg, false)?;
+					LlamaServerGuard::spawn(&cpu_cfg)?
 				}
-			}
+			};
+			early_tts_guard = Some(guard);
 		}
 
 		let needs_ort = profile.asr_backend != "mock"
-			|| profile.tts_backend != "mock"
 			|| profile.aligner_backend != "stub"
 			|| profile.pitch_backend != "stub"
 			|| profile.turn_detector_backend == "smart_turn_v3_onnx"
@@ -567,79 +587,20 @@ impl ProviderBundle {
 			}
 		};
 
-		let (tts, word_tts, tts_guard): (
-			Arc<dyn TtsProvider>,
-			Arc<dyn TtsProvider>,
-			Option<LlamaServerGuard>,
-		) = match profile.tts_backend.as_str() {
-			"mock" => {
-				let mock: Arc<dyn TtsProvider> = Arc::new(MockTts);
-				(Arc::clone(&mock), mock, None)
-			}
-			"kokoro_onnx" => {
-				let rel = profile
-					.tts_model_path
-					.as_deref()
-					.unwrap_or("models/tts/kokoro");
-				let env = ort_env.clone().expect("ort env initialized");
-				let kokoro: Arc<dyn TtsProvider> = Arc::new(KokoroOnnxTts::load(
-					&cfg.resolve_rel(rel),
-					Arc::clone(&lexicon),
-					env,
-					4,
-				)?);
-				(Arc::clone(&kokoro), kokoro, None)
-			}
-			"llama_server_tts" => {
-				let kokoro_concrete: Option<Arc<KokoroOnnxTts>> =
-					if let Some(rel) = profile.tts_model_path.as_deref() {
-						let dir = cfg.resolve_rel(rel);
-						if dir.exists()
-							&& let Some(env) = ort_env.clone()
-						{
-							KokoroOnnxTts::load(&dir, Arc::clone(&lexicon), env, 4)
-								.ok()
-								.map(Arc::new)
-						} else {
-							None
-						}
-					} else {
-						None
-					};
-				let kokoro_fallback: Option<Arc<dyn TtsProvider>> = kokoro_concrete
-					.as_ref()
-					.map(|k| Arc::clone(k) as Arc<dyn TtsProvider>);
-
-				if let Some(guard) = early_tts_guard {
-					let load_or_bootstrap_speaker =
-						|rel_opt: Option<&str>,
-						 text_opt: Option<&String>,
-						 accent: TargetAccent,
-						 voice_id: &str|
-						 -> Option<SpeakerRef> {
+		let (tts, tts_guard): (Arc<dyn TtsProvider>, Option<LlamaServerGuard>) =
+			match profile.tts_backend.as_str() {
+				"mock" => (Arc::new(MockTts), None),
+				"llama_server_tts" => {
+					let guard = early_tts_guard.expect("Qwen3-TTS guard spawned");
+					let load_optional_speaker =
+						|rel_opt: Option<&str>, text_opt: Option<&String>| -> Option<SpeakerRef> {
 							let rel = rel_opt?.trim();
 							if rel.is_empty() {
 								return None;
 							}
 							let path = cfg.resolve_rel(rel);
-							if !path.exists()
-								&& let (Some(kokoro), Some(ref_text)) =
-									(kokoro_concrete.as_ref(), text_opt)
-							{
-								let ref_prof = LearnerProfile {
-									target_accent: accent,
-									voice_id: Some(voice_id.to_string()),
-									..Default::default()
-								};
-								if let Err(err) =
-									kokoro.synthesize_to_wav_file_sync(ref_text, &ref_prof, &path)
-								{
-									warn!(
-										path = %path.display(),
-										error = %err,
-										"failed to bootstrap Qwen3-TTS speaker reference WAV"
-									);
-								}
+							if !path.exists() {
+								return None;
 							}
 							match SpeakerRef::load_wav(&path, text_opt.cloned()) {
 								Ok(spk) => Some(spk),
@@ -647,53 +608,34 @@ impl ProviderBundle {
 									warn!(
 										path = %path.display(),
 										error = %err,
-										"failed to load Qwen3-TTS speaker reference WAV"
+										"failed to load custom Qwen3-TTS speaker WAV; using embedded default"
 									);
 									None
 								}
 							}
 						};
-					let spk_us = load_or_bootstrap_speaker(
+					let spk_us = load_optional_speaker(
 						profile.tts_speaker_us_wav.as_deref(),
 						profile.tts_speaker_us_text.as_ref(),
-						TargetAccent::GeneralAmerican,
-						"af_heart",
 					);
-					let spk_uk = load_or_bootstrap_speaker(
+					let spk_uk = load_optional_speaker(
 						profile.tts_speaker_uk_wav.as_deref(),
 						profile.tts_speaker_uk_text.as_ref(),
-						TargetAccent::BritishRp,
-						"bf_emma",
 					);
 					let primary: Arc<dyn TtsProvider> = Arc::new(LlamaServerTts::new(
 						guard.base_url(),
 						cfg.root_dir.clone(),
 						spk_us,
 						spk_uk,
-						kokoro_fallback.clone(),
 					));
-					let word = kokoro_fallback.unwrap_or_else(|| Arc::clone(&primary));
-					(primary, word, Some(guard))
-				} else if let Some(fb) = kokoro_fallback {
-					warn!("llama-server TTS unavailable; falling back to Kokoro ONNX");
-					(Arc::clone(&fb), fb, None)
-				} else {
-					return Err(ProviderError::MissingAsset {
-						path: profile
-							.tts_server_model_path
-							.clone()
-							.unwrap_or_else(|| "tts_server_model_path".into()),
-						hint: "Run scripts/fetch-models.ps1 to download Qwen3-TTS or Kokoro weights."
-							.into(),
-					});
+					(primary, Some(guard))
 				}
-			}
-			other => {
-				return Err(ProviderError::Runtime(format!(
-					"unsupported tts_backend '{other}'"
-				)));
-			}
-		};
+				other => {
+					return Err(ProviderError::Runtime(format!(
+						"unsupported tts_backend '{other}'"
+					)));
+				}
+			};
 
 		let pronunciation: Arc<dyn PronunciationProvider> = match profile.aligner_backend.as_str() {
 			"stub" => Arc::new(StubPronunciationProvider),
@@ -780,7 +722,6 @@ impl ProviderBundle {
 			asr,
 			llm,
 			tts,
-			word_tts,
 			pitch,
 			pronunciation,
 			lexicon,
@@ -805,18 +746,23 @@ mod tests {
 		let info = inspect_installed_runtime(&cfg);
 		assert_eq!(info.profile_name, "offline_rtx4080");
 		assert_eq!(info.accelerators.len(), 4);
-		assert!(info.models.len() >= 7);
+		assert_eq!(info.models.len(), 7);
 		assert!(!info.active_summary.is_empty());
+		assert!(
+			!info.models.iter().any(|m| m.name.contains("Kokoro")),
+			"Kokoro must not appear in installed runtime inventory"
+		);
 		let ffmpeg = info
 			.accelerators
 			.iter()
-			.find(|a| a.role == "Optional · Media Toolkit")
-			.expect("FFmpeg must be listed as Optional · Media Toolkit");
+			.find(|a| a.role == "Media Toolkit")
+			.expect("FFmpeg must be listed as required Media Toolkit");
+		assert_eq!(ffmpeg.name, "FFmpeg (Portable)");
 		assert!(!ffmpeg.name.to_ascii_lowercase().contains("ffprobe"));
 	}
 
 	#[test]
-	fn checks_all_required_files_for_cohere_and_kokoro_and_marks_missing_qwen3_optional() {
+	fn checks_all_required_files_for_cohere_and_marks_qwen3_required() {
 		let dir = std::env::temp_dir().join(format!(
 			"roarel_registry_strict_{}",
 			std::process::id()
@@ -834,10 +780,6 @@ mod tests {
 		std::fs::create_dir_all(&cohere_dir).unwrap();
 		std::fs::write(cohere_dir.join("tokenizer.json"), b"{}").unwrap();
 
-		let kokoro_dir = cfg.resolve_rel("models/tts/kokoro");
-		std::fs::create_dir_all(&kokoro_dir).unwrap();
-		std::fs::write(kokoro_dir.join("model_fp16.onnx"), b"onnx").unwrap();
-
 		let partial = inspect_installed_runtime(&cfg);
 		let cohere = partial
 			.models
@@ -846,28 +788,17 @@ mod tests {
 			.unwrap();
 		assert!(!cohere.installed, "partial Cohere dir must not count as installed");
 
-		let kokoro = partial
-			.models
-			.iter()
-			.find(|m| m.name.contains("Kokoro"))
-			.unwrap();
-		assert!(!kokoro.installed, "Kokoro without voices must not count as installed");
-
 		let qwen = partial
 			.models
 			.iter()
 			.find(|m| m.name.contains("Qwen3-TTS"))
 			.expect("Qwen3-TTS must remain visible when configured");
 		assert!(!qwen.installed);
-		assert!(qwen.role.contains("Optional"));
+		assert_eq!(qwen.role, "Neural TTS (Qwen3-TTS)");
+		assert!(!qwen.role.contains("Optional"));
 
 		for rel in COHERE_REQUIRED_FILES {
 			let p = cohere_dir.join(rel);
-			std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-			std::fs::write(&p, b"data").unwrap();
-		}
-		for rel in KOKORO_REQUIRED_FILES {
-			let p = kokoro_dir.join(rel);
 			std::fs::create_dir_all(p.parent().unwrap()).unwrap();
 			std::fs::write(&p, b"data").unwrap();
 		}
@@ -877,12 +808,6 @@ mod tests {
 			.models
 			.iter()
 			.find(|m| m.role == "Speech Recognition (ASR)")
-			.unwrap()
-			.installed);
-		assert!(complete
-			.models
-			.iter()
-			.find(|m| m.name.contains("Kokoro"))
 			.unwrap()
 			.installed);
 

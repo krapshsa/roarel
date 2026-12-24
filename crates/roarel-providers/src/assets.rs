@@ -1,6 +1,5 @@
 use roarel_domain::config::ResolvedConfig;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -14,14 +13,13 @@ pub type AssetGroupId = &'static str;
 
 pub const GROUP_RUNTIME_ORT: AssetGroupId = "runtime_ort";
 pub const GROUP_RUNTIME_LLAMA_VULKAN: AssetGroupId = "runtime_llama_vulkan";
+pub const GROUP_RUNTIME_FFMPEG: AssetGroupId = "runtime_ffmpeg";
 pub const GROUP_MODEL_VAD_TURN: AssetGroupId = "model_vad_turn";
 pub const GROUP_MODEL_SWIFTF0: AssetGroupId = "model_swiftf0";
 pub const GROUP_MODEL_PRONUNCIATION: AssetGroupId = "model_pronunciation";
-pub const GROUP_MODEL_KOKORO: AssetGroupId = "model_kokoro";
+pub const GROUP_MODEL_QWEN3_TTS: AssetGroupId = "model_qwen3_tts";
 pub const GROUP_MODEL_ASR: AssetGroupId = "model_asr";
 pub const GROUP_MODEL_LLM: AssetGroupId = "model_llm";
-pub const GROUP_ADDON_QWEN3_TTS: AssetGroupId = "addon_qwen3_tts";
-pub const GROUP_ADDON_FFMPEG: AssetGroupId = "addon_ffmpeg";
 
 pub const COHERE_REQUIRED_FILES: &[&str] = &[
 	"tokenizer.json",
@@ -30,16 +28,6 @@ pub const COHERE_REQUIRED_FILES: &[&str] = &[
 	"encoder_model.onnx_data_1",
 	"decoder_model_merged.onnx",
 	"decoder_model_merged.onnx_data",
-];
-
-pub const KOKORO_REQUIRED_FILES: &[&str] = &[
-	"model_fp16.onnx",
-	"voices/af_heart.bin",
-	"voices/af_bella.bin",
-	"voices/am_michael.bin",
-	"voices/am_fenrir.bin",
-	"voices/bf_emma.bin",
-	"voices/bm_george.bin",
 ];
 
 const USER_AGENT: &str = "roarel-bootstrap/0.1";
@@ -64,13 +52,6 @@ pub enum MirrorPreference {
 pub enum AssetTier {
 	CoreRuntime,
 	CoreModel,
-	OptionalAddon,
-}
-
-impl AssetTier {
-	pub fn is_core(self) -> bool {
-		matches!(self, Self::CoreRuntime | Self::CoreModel)
-	}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,72 +212,6 @@ const VAD_TURN_FILES: &[DirectFileSpec] = &[
 		source: AssetSourceSpec::HuggingFace {
 			repo: "pipecat-ai/smart-turn-v3",
 			path: "smart-turn-v3.2-cpu.onnx",
-		},
-	},
-];
-
-const KOKORO_FILES: &[DirectFileSpec] = &[
-	DirectFileSpec {
-		label: "Kokoro Voice af_heart",
-		rel_path: "models/tts/kokoro/voices/af_heart.bin",
-		estimated_bytes: 522_000,
-		source: AssetSourceSpec::HuggingFace {
-			repo: "onnx-community/Kokoro-82M-v1.0-ONNX",
-			path: "voices/af_heart.bin",
-		},
-	},
-	DirectFileSpec {
-		label: "Kokoro Voice af_bella",
-		rel_path: "models/tts/kokoro/voices/af_bella.bin",
-		estimated_bytes: 522_000,
-		source: AssetSourceSpec::HuggingFace {
-			repo: "onnx-community/Kokoro-82M-v1.0-ONNX",
-			path: "voices/af_bella.bin",
-		},
-	},
-	DirectFileSpec {
-		label: "Kokoro Voice am_michael",
-		rel_path: "models/tts/kokoro/voices/am_michael.bin",
-		estimated_bytes: 522_000,
-		source: AssetSourceSpec::HuggingFace {
-			repo: "onnx-community/Kokoro-82M-v1.0-ONNX",
-			path: "voices/am_michael.bin",
-		},
-	},
-	DirectFileSpec {
-		label: "Kokoro Voice am_fenrir",
-		rel_path: "models/tts/kokoro/voices/am_fenrir.bin",
-		estimated_bytes: 522_000,
-		source: AssetSourceSpec::HuggingFace {
-			repo: "onnx-community/Kokoro-82M-v1.0-ONNX",
-			path: "voices/am_fenrir.bin",
-		},
-	},
-	DirectFileSpec {
-		label: "Kokoro Voice bf_emma",
-		rel_path: "models/tts/kokoro/voices/bf_emma.bin",
-		estimated_bytes: 522_000,
-		source: AssetSourceSpec::HuggingFace {
-			repo: "onnx-community/Kokoro-82M-v1.0-ONNX",
-			path: "voices/bf_emma.bin",
-		},
-	},
-	DirectFileSpec {
-		label: "Kokoro Voice bm_george",
-		rel_path: "models/tts/kokoro/voices/bm_george.bin",
-		estimated_bytes: 522_000,
-		source: AssetSourceSpec::HuggingFace {
-			repo: "onnx-community/Kokoro-82M-v1.0-ONNX",
-			path: "voices/bm_george.bin",
-		},
-	},
-	DirectFileSpec {
-		label: "Kokoro-82M FP16 ONNX",
-		rel_path: "models/tts/kokoro/model_fp16.onnx",
-		estimated_bytes: 163_000_000,
-		source: AssetSourceSpec::HuggingFace {
-			repo: "onnx-community/Kokoro-82M-v1.0-ONNX",
-			path: "onnx/model_fp16.onnx",
 		},
 	},
 ];
@@ -476,6 +391,26 @@ pub const ASSET_CATALOG: &[AssetGroupSpec] = &[
 		}),
 	},
 	AssetGroupSpec {
+		id: GROUP_RUNTIME_FFMPEG,
+		display_name: "FFmpeg Media Toolkit",
+		description: "Portable converter for importing MP4/MP3/M4A/FLAC warmup clips (~150 MB)",
+		tier: AssetTier::CoreRuntime,
+		payload: AssetPayloadSpec::Zip(ZipArchiveSpec {
+			label: "FFmpeg Win64 GPL",
+			archive_rel_path: "runtime/tmp/runtime_ffmpeg.zip",
+			extract_dir_rel: "runtime/bin",
+			estimated_bytes: 150_000_000,
+			source: AssetSourceSpec::GitHubReleaseZip {
+				api_url: None,
+				api_returns_list: false,
+				matcher: None,
+				fallback_url: "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+			},
+			extract_rules: FFMPEG_EXTRACT_RULES,
+			required_files: FFMPEG_REQUIRED_FILES,
+		}),
+	},
+	AssetGroupSpec {
 		id: GROUP_MODEL_SWIFTF0,
 		display_name: "SwiftF0 Pitch Tracker",
 		description: "Intonation & pitch contour extraction (~0.4 MB)",
@@ -490,18 +425,18 @@ pub const ASSET_CATALOG: &[AssetGroupSpec] = &[
 		payload: AssetPayloadSpec::Files(VAD_TURN_FILES),
 	},
 	AssetGroupSpec {
-		id: GROUP_MODEL_KOKORO,
-		display_name: "Kokoro-82M TTS + 6 Voices",
-		description: "Fast offline CPU neural speech synthesis (~166 MB)",
-		tier: AssetTier::CoreModel,
-		payload: AssetPayloadSpec::Files(KOKORO_FILES),
-	},
-	AssetGroupSpec {
 		id: GROUP_MODEL_PRONUNCIATION,
 		display_name: "MMS-300M Pronunciation & CMUdict",
 		description: "Word/phoneme forced alignment & GOP scoring (~360 MB)",
 		tier: AssetTier::CoreModel,
 		payload: AssetPayloadSpec::Files(PRONUNCIATION_FILES),
+	},
+	AssetGroupSpec {
+		id: GROUP_MODEL_QWEN3_TTS,
+		display_name: "Qwen3-TTS 1.7B Neural Voice",
+		description: "Expressive offline conversational TTS with US/UK voices & cloning (~1.5 GB)",
+		tier: AssetTier::CoreModel,
+		payload: AssetPayloadSpec::Files(QWEN3_TTS_FILES),
 	},
 	AssetGroupSpec {
 		id: GROUP_MODEL_ASR,
@@ -516,33 +451,6 @@ pub const ASSET_CATALOG: &[AssetGroupSpec] = &[
 		description: "Offline AI speaking partner & deep diagnostic coach (~7.4 GB)",
 		tier: AssetTier::CoreModel,
 		payload: AssetPayloadSpec::Files(LLM_FILES),
-	},
-	AssetGroupSpec {
-		id: GROUP_ADDON_FFMPEG,
-		display_name: "FFmpeg Media Toolkit",
-		description: "Optional converter for importing MP4/MP3/M4A/FLAC warmup clips (~150 MB)",
-		tier: AssetTier::OptionalAddon,
-		payload: AssetPayloadSpec::Zip(ZipArchiveSpec {
-			label: "FFmpeg Win64 GPL",
-			archive_rel_path: "runtime/tmp/addon_ffmpeg.zip",
-			extract_dir_rel: "runtime/bin",
-			estimated_bytes: 150_000_000,
-			source: AssetSourceSpec::GitHubReleaseZip {
-				api_url: None,
-				api_returns_list: false,
-				matcher: None,
-				fallback_url: "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
-			},
-			extract_rules: FFMPEG_EXTRACT_RULES,
-			required_files: FFMPEG_REQUIRED_FILES,
-		}),
-	},
-	AssetGroupSpec {
-		id: GROUP_ADDON_QWEN3_TTS,
-		display_name: "Qwen3-TTS 1.7B Expressive Voice",
-		description: "Optional Vulkan GPU conversational TTS with voice cloning (~1.5 GB)",
-		tier: AssetTier::OptionalAddon,
-		payload: AssetPayloadSpec::Files(QWEN3_TTS_FILES),
 	},
 ];
 
@@ -581,8 +489,6 @@ pub struct BootstrapInventory {
 	pub core_partial_bytes: u64,
 	pub core_estimated_bytes: u64,
 	pub core_missing_estimated_bytes: u64,
-	pub optional_installed_bytes: u64,
-	pub optional_estimated_bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -712,8 +618,6 @@ pub fn inspect_bootstrap_inventory(cfg: &ResolvedConfig) -> BootstrapInventory {
 	let mut core_partial_bytes = 0u64;
 	let mut core_estimated_bytes = 0u64;
 	let mut core_missing_estimated_bytes = 0u64;
-	let mut optional_installed_bytes = 0u64;
-	let mut optional_estimated_bytes = 0u64;
 
 	for spec in ASSET_CATALOG {
 		let (installed_files, total_files, installed_bytes, partial_bytes, missing_est) =
@@ -779,15 +683,10 @@ pub fn inspect_bootstrap_inventory(cfg: &ResolvedConfig) -> BootstrapInventory {
 		};
 
 		let estimated_bytes = spec.estimated_bytes();
-		if spec.tier.is_core() {
-			core_installed_bytes += installed_bytes;
-			core_partial_bytes += partial_bytes;
-			core_estimated_bytes += estimated_bytes;
-			core_missing_estimated_bytes += missing_est;
-		} else {
-			optional_installed_bytes += installed_bytes;
-			optional_estimated_bytes += estimated_bytes;
-		}
+		core_installed_bytes += installed_bytes;
+		core_partial_bytes += partial_bytes;
+		core_estimated_bytes += estimated_bytes;
+		core_missing_estimated_bytes += missing_est;
 
 		groups.push(AssetGroupStatus {
 			id: spec.id,
@@ -806,7 +705,7 @@ pub fn inspect_bootstrap_inventory(cfg: &ResolvedConfig) -> BootstrapInventory {
 	let needs_core_setup = !is_mock_profile
 		&& groups
 			.iter()
-			.any(|g| g.tier.is_core() && g.state != AssetInstallState::Installed);
+			.any(|g| g.state != AssetInstallState::Installed);
 
 	BootstrapInventory {
 		profile_name: cfg.raw.active_profile.clone(),
@@ -817,8 +716,6 @@ pub fn inspect_bootstrap_inventory(cfg: &ResolvedConfig) -> BootstrapInventory {
 		core_partial_bytes,
 		core_estimated_bytes,
 		core_missing_estimated_bytes,
-		optional_installed_bytes,
-		optional_estimated_bytes,
 	}
 }
 
@@ -1765,18 +1662,13 @@ fn try_extract_cached_archive(
 	extracted
 }
 
-pub fn download_selected_assets(
+pub fn download_core_assets(
 	cfg: &ResolvedConfig,
 	mirror: MirrorPreference,
-	include_optional_ids: &[String],
 	cancel: Arc<AtomicBool>,
 	mut on_progress: impl FnMut(BootstrapProgress) + Send,
 ) -> Result<BootstrapOutcome, AssetDownloadError> {
-	let optional_set: HashSet<&str> = include_optional_ids.iter().map(String::as_str).collect();
-	let selected: Vec<&AssetGroupSpec> = ASSET_CATALOG
-		.iter()
-		.filter(|g| g.tier.is_core() || optional_set.contains(g.id))
-		.collect();
+	let selected: Vec<&AssetGroupSpec> = ASSET_CATALOG.iter().collect();
 
 	let mut group_states: Vec<GroupProgressState> = Vec::with_capacity(selected.len());
 	let mut total_files = 0usize;
@@ -2953,6 +2845,10 @@ mod tests {
 		let empty_inv = inspect_bootstrap_inventory(&offline_cfg);
 		assert!(!empty_inv.is_mock_profile);
 		assert!(empty_inv.needs_core_setup);
+		assert_eq!(empty_inv.groups.len(), 9);
+		assert!(empty_inv.groups.iter().any(|g| g.id == GROUP_RUNTIME_FFMPEG));
+		assert!(empty_inv.groups.iter().any(|g| g.id == GROUP_MODEL_QWEN3_TTS));
+		assert!(!empty_inv.groups.iter().any(|g| g.id.contains("kokoro")));
 		assert_eq!(empty_inv.core_installed_bytes, 0);
 		assert_eq!(empty_inv.core_partial_bytes, 0);
 		assert!(empty_inv

@@ -5,7 +5,7 @@ use roarel_domain::prosody::{
 };
 use roarel_providers::cohere_asr::CohereTranscribeAsr;
 use roarel_providers::g2p_en::EnglishLexicon;
-use roarel_providers::kokoro_tts::KokoroOnnxTts;
+use roarel_providers::llama_tts::EMBEDDED_WARMUP_WAV;
 use roarel_providers::mms_pronunciation::MmsPronunciationScorer;
 use roarel_providers::ort_init::init_ort_from_dll;
 use roarel_providers::silero_vad::SileroVadOnnx;
@@ -19,6 +19,36 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+fn decode_pcm16_wav_mono(wav: &[u8]) -> (Vec<i16>, u32) {
+	assert!(wav.len() >= 44 && &wav[0..4] == b"RIFF" && &wav[8..12] == b"WAVE");
+	let mut sr = 24_000u32;
+	let mut channels = 1usize;
+	let mut offset = 12usize;
+	let mut data_slice: Option<&[u8]> = None;
+	while offset + 8 <= wav.len() {
+		let id = &wav[offset..offset + 4];
+		let sz = u32::from_le_bytes(wav[offset + 4..offset + 8].try_into().unwrap()) as usize;
+		let body_start = offset + 8;
+		let body_end = (body_start + sz).min(wav.len());
+		if id == b"fmt " && body_end - body_start >= 16 {
+			channels = u16::from_le_bytes(wav[body_start + 2..body_start + 4].try_into().unwrap())
+				as usize;
+			sr = u32::from_le_bytes(wav[body_start + 4..body_start + 8].try_into().unwrap());
+		} else if id == b"data" {
+			data_slice = Some(&wav[body_start..body_end]);
+			break;
+		}
+		offset = body_end + (sz & 1);
+	}
+	let raw = data_slice.expect("WAV must contain data chunk");
+	let (pairs, _) = raw.as_chunks::<2>();
+	let mut samples = Vec::with_capacity(pairs.len() / channels.max(1));
+	for frame in pairs.chunks_exact(channels.max(1)) {
+		samples.push(i16::from_le_bytes(frame[0]));
+	}
+	(samples, sr)
+}
 
 #[tokio::test]
 #[ignore = "inspect ONNX graph inputs/outputs"]
@@ -61,88 +91,13 @@ async fn real_offline_onnx_speech_stack_smoke_test() {
 	);
 	println!("CMUdict loaded: {} entries", lexicon.len());
 
-	let t0 = Instant::now();
-	let tts = KokoroOnnxTts::load(
-		&cfg.resolve_rel("models/tts/kokoro"),
-		Arc::clone(&lexicon),
-		env.clone(),
-		4,
-	)
-	.expect("load Kokoro TTS");
-	assert_eq!(tts.name(), "kokoro_82m_fp16_onnx_cpu");
-	let (tx, mut rx) = mpsc::channel::<TtsAudioChunk>(8);
-	let sentence = "I think working remotely for 2 years really helps me focus better.";
-	tts.synthesize_stream(
-		sentence,
-		&LearnerProfile::default(),
-		tx,
-		CancellationToken::new(),
-	)
-	.await
-	.expect("Kokoro synth");
-	let mut pcm_24k_f32 = Vec::new();
-	while let Some(chunk) = rx.recv().await {
-		pcm_24k_f32.extend_from_slice(&chunk.samples_f32);
-	}
+	let (pcm_i16, sr) = decode_pcm16_wav_mono(EMBEDDED_WARMUP_WAV);
+	let pcm_f32: Vec<f32> = pcm_i16.iter().map(|&s| s as f32 / 32768.0).collect();
 	assert!(
-		pcm_24k_f32.len() > 24_000,
-		"Kokoro must produce >1s of speech audio, got {} samples",
-		pcm_24k_f32.len()
+		pcm_i16.len() > sr as usize,
+		"embedded warmup WAV must contain >1s speech, got {} samples @ {sr} Hz",
+		pcm_i16.len()
 	);
-	println!(
-		"Kokoro TTS ({}) OK: {} samples ({:.2}s) in {:?}",
-		tts.name(),
-		pcm_24k_f32.len(),
-		pcm_24k_f32.len() as f32 / 24_000.0,
-		t0.elapsed()
-	);
-
-	let male_prof = LearnerProfile {
-		voice_id: Some("am_michael".into()),
-		..Default::default()
-	};
-	let (tx2, mut rx2) = mpsc::channel::<TtsAudioChunk>(4);
-	tts.synthesize_stream("Great job today!", &male_prof, tx2, CancellationToken::new())
-		.await
-		.expect("Kokoro male voice synth");
-	let mut male_samples = 0usize;
-	while let Some(chunk) = rx2.recv().await {
-		male_samples += chunk.samples_f32.len();
-	}
-	assert!(male_samples > 8_000, "am_michael voice must synthesize audio");
-	println!("Kokoro voice am_michael OK: {} samples", male_samples);
-
-	for uk_voice in ["bf_emma", "bm_george"] {
-		let uk_prof = LearnerProfile {
-			target_accent: TargetAccent::BritishRp,
-			voice_id: Some(uk_voice.into()),
-			..Default::default()
-		};
-		let (tx_uk, mut rx_uk) = mpsc::channel::<TtsAudioChunk>(8);
-		tts.synthesize_stream(
-			"Hey! How did your week go? Did you manage to unwind at all over the weekend?",
-			&uk_prof,
-			tx_uk,
-			CancellationToken::new(),
-		)
-		.await
-		.expect("Kokoro UK voice synth");
-		let mut uk_chunks = 0usize;
-		while let Some(chunk) = rx_uk.recv().await {
-			assert!(chunk.samples_f32.iter().all(|s| s.is_finite()));
-			let rms = (chunk.samples_f32.iter().map(|s| s * s).sum::<f32>()
-				/ chunk.samples_f32.len().max(1) as f32)
-				.sqrt();
-			assert!(rms > 0.02, "{uk_voice} chunk {uk_chunks} silent (rms={rms:.5})");
-			uk_chunks += 1;
-		}
-		assert_eq!(uk_chunks, 2, "{uk_voice} must speak both opening sentences");
-	}
-
-	let pcm_24k_i16: Vec<i16> = pcm_24k_f32
-		.iter()
-		.map(|&s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
-		.collect();
 
 	let t1 = Instant::now();
 	let asr = CohereTranscribeAsr::load(
@@ -152,13 +107,14 @@ async fn real_offline_onnx_speech_stack_smoke_test() {
 	)
 	.expect("load Cohere Transcribe 2.0 Nano");
 	let clean = asr
-		.transcribe(&pcm_24k_i16, SampleRateHz(24_000), AsrMode::Clean)
+		.transcribe(&pcm_i16, SampleRateHz(sr), AsrMode::Clean)
 		.await
 		.expect("Cohere clean transcribe");
 	println!("Cohere Clean ASR ({:?}): \"{}\"", t1.elapsed(), clean.text);
+	let lower = clean.text.to_lowercase();
 	assert!(
-		clean.text.to_lowercase().contains("remote") || clean.text.to_lowercase().contains("focus"),
-		"Cohere ASR must accurately recognize synthesized English, got: {}",
+		lower.contains("coffee") || lower.contains("week") || lower.contains("chat"),
+		"Cohere ASR must accurately recognize embedded English warmup WAV, got: {}",
 		clean.text
 	);
 
@@ -172,12 +128,7 @@ async fn real_offline_onnx_speech_stack_smoke_test() {
 	)
 	.expect("load MMS-300M Forced Aligner");
 	let words = scorer
-		.score_words(
-			&pcm_24k_i16,
-			SampleRateHz(24_000),
-			&clean.text,
-			TargetAccent::GeneralAmerican,
-		)
+		.score_words(&pcm_i16, SampleRateHz(sr), &clean.text, TargetAccent::GeneralAmerican)
 		.await
 		.expect("MMS score_words");
 	println!("MMS Forced Alignment + GOP ({:?}): {} words", t2.elapsed(), words.len());
@@ -193,13 +144,13 @@ async fn real_offline_onnx_speech_stack_smoke_test() {
 	let pitch = SwiftF0Pitch::load(&cfg.resolve_rel("models/prosody/swiftf0.onnx"), env.clone())
 		.expect("load SwiftF0");
 	let f0 = pitch
-		.extract_f0_hz(&pcm_24k_i16, SampleRateHz(24_000))
+		.extract_f0_hz(&pcm_i16, SampleRateHz(sr))
 		.await
 		.expect("SwiftF0 extract");
-	let duration_ms = ((pcm_24k_i16.len() as u64) * 1000 / 24_000) as u32;
+	let duration_ms = ((pcm_i16.len() as u64) * 1000 / sr as u64) as u32;
 	let (_, pitch_semitones) = normalize_f0_to_semitones(&f0);
 	let stress_mismatches =
-		detect_lexical_stress_mismatches(&words, &pcm_24k_i16, 24_000, &pitch_semitones);
+		detect_lexical_stress_mismatches(&words, &pcm_i16, sr, &pitch_semitones);
 	let summary = build_prosody_summary(&words, duration_ms, &f0, stress_mismatches);
 	println!(
 		"SwiftF0 + Prosody ({:?}): median_f0={:?} Hz, WPM={:.1}, Artic={:.1}, MLR={:.1}, ending={:?}, nPVI={:.1}, stress_mismatches={}",
@@ -221,13 +172,15 @@ async fn real_offline_onnx_speech_stack_smoke_test() {
 		env.clone(),
 	)
 	.expect("load Smart Turn v3.2");
-	let pcm_16k_f32: Vec<f32> = pcm_24k_f32
-		.iter()
-		.step_by(3)
-		.flat_map(|&s| [s, s])
-		.collect();
+	let out_len_16k = ((pcm_f32.len() as u64) * 16_000 / sr as u64) as usize;
+	let mut speech_16k = Vec::with_capacity(out_len_16k);
+	let step = sr as f64 / 16_000.0;
+	for i in 0..out_len_16k {
+		let src = ((i as f64) * step).floor() as usize;
+		speech_16k.push(pcm_f32[src.min(pcm_f32.len() - 1)]);
+	}
 	let eot_prob = smart_turn
-		.end_of_turn_probability(&pcm_16k_f32)
+		.end_of_turn_probability(&speech_16k)
 		.expect("Smart Turn inference");
 	println!(
 		"Smart Turn v3.2 ({:?}): end_of_turn_prob={:.3}",
@@ -242,12 +195,6 @@ async fn real_offline_onnx_speech_stack_smoke_test() {
 	let silence = vec![0.0f32; 512];
 	let p_silence = vad.speech_probability(&silence).expect("Silero VAD silence");
 	vad.reset();
-	let out_len_16k = (pcm_24k_f32.len() * 2) / 3;
-	let mut speech_16k = Vec::with_capacity(out_len_16k);
-	for i in 0..out_len_16k {
-		let src = (i as f64 * 1.5).floor() as usize;
-		speech_16k.push(pcm_24k_f32[src.min(pcm_24k_f32.len() - 1)]);
-	}
 	let mut max_speech_p = 0.0f32;
 	for chunk in speech_16k.as_chunks::<512>().0 {
 		let p = vad.speech_probability(chunk).expect("Silero VAD speech");
@@ -306,12 +253,11 @@ async fn real_offline_llama_server_smoke_test() {
 	println!("llama-server healthy in {:?}", t0.elapsed());
 
 	let native_audio = profile.llm_native_audio_input && mmproj_path.is_some();
-	let warmup_wav = cfg.resolve_rel("models/tts/qwen3-tts/voices/us_warm.wav");
 	let t_warm = Instant::now();
 	LlamaServerGuard::warmup_llm_url(
 		guard.base_url(),
-		if native_audio && warmup_wav.exists() {
-			Some(warmup_wav.as_path())
+		if native_audio {
+			Some(EMBEDDED_WARMUP_WAV)
 		} else {
 			None
 		},
@@ -359,55 +305,52 @@ async fn real_offline_llama_server_smoke_test() {
 	assert!(!reply.trim().is_empty());
 
 	if native_audio {
-		let ref_wav = cfg.resolve_rel("models/tts/qwen3-tts/voices/us_warm.wav");
-		if ref_wav.exists() {
-			let wav_bytes = std::fs::read(&ref_wav).expect("read us_warm.wav");
-			let t_audio = Instant::now();
-			let (tx_a, mut rx_a) = mpsc::channel::<String>(64);
-			let drain_a = tokio::spawn(async move {
-				let mut n = 0usize;
-				while rx_a.recv().await.is_some() {
-					n += 1;
-				}
-				n
-			});
-			let audio_reply = llm
-				.stream_chat(
-					LlmRequest {
-						messages: vec![
-							ChatMessage {
-								role: "system".into(),
-								content: "You are a warm American English speaking partner. Reply in 1-2 short spoken sentences.".into(),
-							},
-							ChatMessage {
-								role: "user".into(),
-								content: "Reply naturally to what I just said.".into(),
-							},
-						],
-						thinking: false,
-						json_schema: None,
-						max_tokens: 90,
-						temperature: 0.7,
-						input_audio_wav: Some(wav_bytes),
-					},
-					tx_a,
-					CancellationToken::new(),
-				)
-				.await
-				.expect("Native audio stream_chat");
-			let a_chunks = drain_a.await.unwrap();
-			println!(
-				"Native Audio Fast Path ({:?}, {a_chunks} chunks): {audio_reply}",
-				t_audio.elapsed()
-			);
-			let lower_audio = audio_reply.to_lowercase();
-			assert!(
-				lower_audio.contains("coffee")
-					|| lower_audio.contains("week")
-					|| lower_audio.contains("chat"),
-				"native audio reply must reflect spoken content of us_warm.wav, got: {audio_reply}"
-			);
-		}
+		let wav_bytes = EMBEDDED_WARMUP_WAV.to_vec();
+		let t_audio = Instant::now();
+		let (tx_a, mut rx_a) = mpsc::channel::<String>(64);
+		let drain_a = tokio::spawn(async move {
+			let mut n = 0usize;
+			while rx_a.recv().await.is_some() {
+				n += 1;
+			}
+			n
+		});
+		let audio_reply = llm
+			.stream_chat(
+				LlmRequest {
+					messages: vec![
+						ChatMessage {
+							role: "system".into(),
+							content: "You are a warm American English speaking partner. Reply in 1-2 short spoken sentences.".into(),
+						},
+						ChatMessage {
+							role: "user".into(),
+							content: "Reply naturally to what I just said.".into(),
+						},
+					],
+					thinking: false,
+					json_schema: None,
+					max_tokens: 90,
+					temperature: 0.7,
+					input_audio_wav: Some(wav_bytes),
+				},
+				tx_a,
+				CancellationToken::new(),
+			)
+			.await
+			.expect("Native audio stream_chat");
+		let a_chunks = drain_a.await.unwrap();
+		println!(
+			"Native Audio Fast Path ({:?}, {a_chunks} chunks): {audio_reply}",
+			t_audio.elapsed()
+		);
+		let lower_audio = audio_reply.to_lowercase();
+		assert!(
+			lower_audio.contains("coffee")
+				|| lower_audio.contains("week")
+				|| lower_audio.contains("chat"),
+			"native audio reply must reflect spoken content of embedded warmup WAV, got: {audio_reply}"
+		);
 	}
 
 	let t2 = Instant::now();
@@ -460,46 +403,11 @@ async fn real_offline_llama_server_smoke_test() {
 #[ignore = "requires Vulkan llama-server and Qwen3-TTS GGUF weights"]
 async fn real_offline_vulkan_qwen3_tts_smoke_test() {
 	use roarel_providers::llama_server::{LlamaServerConfig, LlamaServerGuard};
-	use roarel_providers::llama_tts::{LlamaServerTts, SpeakerRef};
+	use roarel_providers::llama_tts::LlamaServerTts;
 
 	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
 	let cfg = AppConfig::load_from_file(&root.join("config.toml")).unwrap();
 	let env = init_ort_from_dll(&cfg.onnxruntime_dll_path()).expect("load onnxruntime.dll");
-	let lexicon = Arc::new(
-		EnglishLexicon::load_cmudict(&cfg.resolve_rel("models/pronunciation/cmudict.dict"))
-			.expect("load cmudict"),
-	);
-	let kokoro = Arc::new(
-		KokoroOnnxTts::load(
-			&cfg.resolve_rel("models/tts/kokoro"),
-			Arc::clone(&lexicon),
-			env.clone(),
-			4,
-		)
-		.expect("load Kokoro fallback"),
-	);
-
-	let us_ref_text = "Hey there! Honestly, I love chatting over a cup of coffee and hearing how your week is going.";
-	let uk_ref_text = "Hello there! It's lovely to catch up with you today and hear what you've been working on lately.";
-	let us_ref_path = cfg.resolve_rel("models/tts/qwen3-tts/voices/us_warm.wav");
-	let uk_ref_path = cfg.resolve_rel("models/tts/qwen3-tts/voices/uk_rp.wav");
-
-	for (path, text, accent, voice_id) in [
-		(&us_ref_path, us_ref_text, TargetAccent::GeneralAmerican, "af_heart"),
-		(&uk_ref_path, uk_ref_text, TargetAccent::BritishRp, "bf_emma"),
-	] {
-		if !path.exists() {
-			let prof = LearnerProfile {
-				target_accent: accent,
-				voice_id: Some(voice_id.into()),
-				..Default::default()
-			};
-			kokoro
-				.synthesize_to_wav_file_sync(text, &prof, path)
-				.expect("synthesize reference voice WAV");
-			println!("Generated reference WAV: {}", path.display());
-		}
-	}
 
 	let tts_cfg = LlamaServerConfig {
 		bin_path: cfg.llama_server_path(),
@@ -526,15 +434,7 @@ async fn real_offline_vulkan_qwen3_tts_smoke_test() {
 		.expect("Vulkan Qwen3-TTS healthy");
 	println!("Vulkan Qwen3-TTS healthy in {:?}", t_load.elapsed());
 
-	let spk_us = SpeakerRef::load_wav(&us_ref_path, Some(us_ref_text.into())).ok();
-	let spk_uk = SpeakerRef::load_wav(&uk_ref_path, Some(uk_ref_text.into())).ok();
-	let tts = LlamaServerTts::new(
-		guard.base_url(),
-		cfg.root_dir.clone(),
-		spk_us,
-		spk_uk,
-		Some(Arc::clone(&kokoro) as Arc<dyn TtsProvider>),
-	);
+	let tts = LlamaServerTts::new(guard.base_url(), cfg.root_dir.clone(), None, None);
 
 	{
 		let (tx, mut rx) = mpsc::channel::<TtsAudioChunk>(32);
@@ -627,18 +527,19 @@ async fn real_offline_vulkan_qwen3_tts_smoke_test() {
 		speech_rate: 0.85,
 		..Default::default()
 	};
-	let (tx_fb, mut rx_fb) = mpsc::channel::<TtsAudioChunk>(32);
-	let fb_drain = tokio::spawn(async move {
-		let mut n = 0usize;
-		while let Some(c) = rx_fb.recv().await {
-			n += c.samples_f32.len();
+	let (tx_slow, mut rx_slow) = mpsc::channel::<TtsAudioChunk>(32);
+	let slow_drain = tokio::spawn(async move {
+		let mut samples = Vec::new();
+		while let Some(c) = rx_slow.recv().await {
+			samples.extend_from_slice(&c.samples_f32);
 		}
-		n
+		samples
 	});
-	tts.synthesize_stream("Working remotely.", &slow_prof, tx_fb, CancellationToken::new())
+	tts.synthesize_stream("Working remotely.", &slow_prof, tx_slow, CancellationToken::new())
 		.await
-		.expect("0.85x speed must delegate to Kokoro fallback cleanly");
-	let fb_samples = fb_drain.await.unwrap();
-	assert!(fb_samples > 8_000);
+		.expect("0.85x WSOLA Qwen3-TTS speed must succeed");
+	let slow_samples = slow_drain.await.unwrap();
+	assert!(slow_samples.len() > 8_000);
+	assert!(slow_samples.iter().all(|s| s.is_finite()));
 	drop(guard);
 }

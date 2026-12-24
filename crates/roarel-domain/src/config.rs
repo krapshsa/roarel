@@ -310,14 +310,24 @@ mod tests {
 			.llama_server_path()
 			.ends_with(Path::new("runtime").join("bin").join("llama-server.exe")));
 		assert!(resolved.raw.paths.ffprobe_bin.is_empty());
+		assert!(resolved.active_profile().tts_model_path.is_none());
 
-		let legacy_with_ffprobe = include_str!("../../../config.toml").replace(
-			"ffmpeg_bin = \"runtime/bin/ffmpeg.exe\"",
-			"ffmpeg_bin = \"runtime/bin/ffmpeg.exe\"\nffprobe_bin = \"runtime/bin/ffprobe.exe\"",
-		);
+		let legacy_with_ffprobe = include_str!("../../../config.toml")
+			.replace(
+				"ffmpeg_bin = \"runtime/bin/ffmpeg.exe\"",
+				"ffmpeg_bin = \"runtime/bin/ffmpeg.exe\"\nffprobe_bin = \"runtime/bin/ffprobe.exe\"",
+			)
+			.replace(
+				"tts_backend = \"llama_server_tts\"",
+				"tts_backend = \"llama_server_tts\"\ntts_model_path = \"models/tts/kokoro\"",
+			);
 		let parsed_legacy =
-			AppConfig::parse_str(&legacy_with_ffprobe).expect("legacy config with ffprobe_bin must parse");
+			AppConfig::parse_str(&legacy_with_ffprobe).expect("legacy config with ffprobe_bin and tts_model_path must parse");
 		assert_eq!(parsed_legacy.paths.ffprobe_bin, "runtime/bin/ffprobe.exe");
+		assert_eq!(
+			parsed_legacy.profiles["offline_rtx4080"].tts_model_path.as_deref(),
+			Some("models/tts/kokoro")
+		);
 	}
 
 	#[test]

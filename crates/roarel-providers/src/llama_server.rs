@@ -2,7 +2,7 @@ use crate::ProviderError;
 use crate::traits::{LlmProvider, LlmRequest};
 use async_trait::async_trait;
 use serde_json::json;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -146,7 +146,7 @@ impl LlamaServerGuard {
 
 	pub async fn warmup_llm_url(
 		base_url: &str,
-		sample_wav_path: Option<&Path>,
+		sample_wav_bytes: Option<&[u8]>,
 	) -> Result<(), ProviderError> {
 		let client = reqwest::Client::builder()
 			.connect_timeout(Duration::from_secs(5))
@@ -155,19 +155,14 @@ impl LlamaServerGuard {
 			.unwrap_or_else(|_| reqwest::Client::new());
 		let url = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
 		let warmup_sys = "You are a warm General American English conversation partner talking aloud with a learner practicing daily conversation and workplace small talk. Reply in 1 to 3 short natural spoken sentences using contractions and plain spoken phrasing without robotic openers or markdown. If the learner makes a noticeable grammar slip, mirror the natural form smoothly inside your reply without lecturing. Remember learner context naturally and end with one concrete follow-up question.";
-		let user_content = if let Some(wav_path) = sample_wav_path {
-			let p = wav_path.to_path_buf();
-			if let Ok(Ok(bytes)) = tokio::task::spawn_blocking(move || std::fs::read(&p)).await
-				&& bytes.len() >= 44
-			{
-				let b64 = encode_base64(&bytes);
-				json!([
-					{ "type": "input_audio", "input_audio": { "data": b64, "format": "wav" } },
-					{ "type": "text", "text": "Warmup." }
-				])
-			} else {
-				json!("Warmup.")
-			}
+		let user_content = if let Some(bytes) = sample_wav_bytes
+			&& bytes.len() >= 44
+		{
+			let b64 = encode_base64(bytes);
+			json!([
+				{ "type": "input_audio", "input_audio": { "data": b64, "format": "wav" } },
+				{ "type": "text", "text": "Warmup." }
+			])
 		} else {
 			json!("Warmup.")
 		};

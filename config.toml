@@ -54,7 +54,6 @@ llm_parallel_slots = 1
 llm_gpu_layers = 99
 llm_kv_cache_quant = "q8_0"
 tts_backend = "llama_server_tts"
-tts_model_path = "models/tts/kokoro"
 tts_server_model_path = "models/tts/qwen3-tts/Qwen3-TTS-12Hz-1.7B-Base-Q4_K_M.gguf"
 tts_server_mmproj_path = "models/tts/qwen3-tts/mmproj-Qwen3-TTS-12Hz-1.7B-Base-Q8_0.gguf"
 tts_server_device = "Vulkan0"

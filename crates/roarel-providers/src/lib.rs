@@ -1,7 +1,6 @@
 pub mod assets;
 pub mod cohere_asr;
 pub mod g2p_en;
-pub mod kokoro_tts;
 pub mod llama_server;
 pub mod llama_tts;
 pub mod mms_pronunciation;
