@@ -872,3 +872,66 @@ fn fluency_sprint_scores_round_and_saves_speaking_island_to_fsrs() {
 	drop(orch);
 	let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn fresh_launch_and_new_session_do_not_auto_create_empty_session_cards() {
+	let (root, cfg, _audio, orch, rx) = spawn_test_orchestrator("coach_lazy_sessions");
+
+	assert!(
+		orch.list_sessions(20).is_empty(),
+		"fresh launch must not auto-create an empty session card"
+	);
+
+	let draft_before_turn = orch.active_session_id();
+	let reopened = CoachStore::open(&cfg.sqlite_db_path()).unwrap();
+	assert!(
+		reopened.list_sessions(20).unwrap().is_empty(),
+		"fresh launch must not insert an empty row into sessions table"
+	);
+
+	orch.set_scenario("Job interview and behavioral storytelling".into());
+	assert!(
+		orch.list_sessions(20).is_empty(),
+		"changing scenario on an empty draft must not persist an empty session card"
+	);
+
+	orch.simulate_sample_turn();
+	wait_for_user_turn_committed(&rx);
+
+	let after_first = orch.list_sessions(20);
+	assert_eq!(after_first.len(), 1);
+	assert_eq!(after_first[0].session_id, draft_before_turn);
+	assert_eq!(
+		after_first[0].scenario,
+		"Job interview and behavioral storytelling"
+	);
+
+	let draft_next = orch.start_new_session().unwrap();
+	assert_ne!(draft_next, draft_before_turn);
+	assert_eq!(
+		orch.list_sessions(20).len(),
+		1,
+		"clicking New Chat must not auto-create an empty session card before any turn is sent"
+	);
+
+	let _ = orch.switch_to_session(draft_before_turn).unwrap();
+	assert_eq!(
+		orch.list_sessions(20).len(),
+		1,
+		"switching away from an unused draft must leave no orphan empty session"
+	);
+
+	let deleted_last = orch
+		.delete_session(draft_before_turn)
+		.unwrap()
+		.expect("deleting the only persisted session must return a fresh draft");
+	assert_ne!(deleted_last.0, draft_before_turn);
+	assert!(deleted_last.1.is_empty());
+	assert!(
+		orch.list_sessions(20).is_empty(),
+		"deleting the last session must not auto-spawn a new empty session card"
+	);
+
+	drop(orch);
+	let _ = std::fs::remove_dir_all(&root);
+}
