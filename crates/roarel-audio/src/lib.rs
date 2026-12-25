@@ -1,5 +1,6 @@
 pub mod aec;
 pub mod engine;
+pub mod level;
 pub mod resample;
 pub mod wav;
 
