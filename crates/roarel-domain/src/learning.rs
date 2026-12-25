@@ -1,7 +1,15 @@
 use crate::config::UiLocale;
+use crate::leetcode::{
+	LeetCodeInterviewStyle, ResolvedLeetCodeProblem, build_leetcode_interviewer_directive,
+	build_leetcode_scenario_tag, default_leetcode_problem, parse_leetcode_scenario_tag,
+};
 use crate::models::{
 	AnalysisStatus, CoachDiagnosis, MaterialCard, ReviewItem, TrafficLight, TurnId, TurnRecord,
 	TurnRole,
+};
+use crate::scenarios::{
+	SubScenarioSpec, build_sub_scenario_tag, default_sub_scenario, find_sub_scenario,
+	parse_sub_scenario_tag,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -13,15 +21,17 @@ pub enum ScenarioId {
 	Standup,
 	Debate,
 	Circumlocution,
+	LeetCode,
 }
 
 impl ScenarioId {
-	pub const ALL: [ScenarioId; 5] = [
+	pub const ALL: [ScenarioId; 6] = [
 		Self::SmallTalk,
 		Self::Interview,
 		Self::Standup,
 		Self::Debate,
 		Self::Circumlocution,
+		Self::LeetCode,
 	];
 
 	pub fn slug(self) -> &'static str {
@@ -31,6 +41,7 @@ impl ScenarioId {
 			Self::Standup => "standup",
 			Self::Debate => "debate",
 			Self::Circumlocution => "circumlocution",
+			Self::LeetCode => "leetcode",
 		}
 	}
 
@@ -41,6 +52,7 @@ impl ScenarioId {
 			Self::Standup => "Daily engineering standup and concise status updates",
 			Self::Debate => "Structured opinion sharing and respectful debate",
 			Self::Circumlocution => "Zero-L1 circumlocution and paraphrasing game (describe ideas without naming the exact word so the partner guesses it)",
+			Self::LeetCode => "LeetCode technical algorithm interview",
 		}
 	}
 }
@@ -334,6 +346,57 @@ const CIRCUMLOCUTION_SPEC: ScenarioMissionSpec = ScenarioMissionSpec {
 	examples: CIRCUMLOCUTION_EXAMPLES,
 };
 
+const LEETCODE_EXAMPLES: &[WorkedExample] = &[
+	WorkedExample {
+		phrase: "trade space for time",
+		example_sentence: "We can trade space for time by storing seen values in a hash map.",
+		meaning: LocalizedText {
+			zh_tw: "以空間換取時間（說明最佳化權衡的核心說法）",
+			zh_cn: "以空间换取时间（说明优化权衡的核心说法）",
+			en: "use extra memory to reduce time complexity",
+		},
+	},
+	WorkedExample {
+		phrase: "in amortized O(1) time",
+		example_sentence: "With a hash map and a doubly linked list, both get and put run in amortized O(1) time.",
+		meaning: LocalizedText {
+			zh_tw: "以均攤常數時間完成操作",
+			zh_cn: "以均摊常数时间完成操作",
+			en: "achieve constant time per operation on average across a sequence of calls",
+		},
+	},
+	WorkedExample {
+		phrase: "walk through an edge case",
+		example_sentence: "Let me walk through an edge case where the input array is empty or has duplicates.",
+		meaning: LocalizedText {
+			zh_tw: "口頭演練邊界案例以驗證演算法正確性",
+			zh_cn: "口头演练边界案例以验证算法正确性",
+			en: "trace the algorithm step by step on a tricky boundary input",
+		},
+	},
+];
+
+const LEETCODE_SPEC: ScenarioMissionSpec = ScenarioMissionSpec {
+	id: ScenarioId::LeetCode,
+	title: LocalizedText {
+		zh_tw: "LeetCode 面試",
+		zh_cn: "LeetCode 面试",
+		en: "LeetCode Interview",
+	},
+	subtitle: LocalizedText {
+		zh_tw: "指定任意題目或盲抽高頻題，實戰英文演算法白板口說面試",
+		zh_cn: "指定任意题目或盲抽高频题，实战英文算法白板口语面试",
+		en: "Pick any LeetCode problem or draw a classic for a realistic spoken technical interview",
+	},
+	mission_goal: LocalizedText {
+		zh_tw: "用流暢英文釐清限制、推導最佳解、交代 Big-O 複雜度並演練邊界條件",
+		zh_cn: "用流畅英文厘清限制、推导最优解、交代 Big-O 复杂度并演练边界条件",
+		en: "Clarify constraints, evolve brute force to optimal, justify Big-O complexity, and dry-run edge cases aloud",
+	},
+	starter_question: "Let's dive into LeetCode 146, LRU Cache. You need to design a fixed-capacity cache supporting get and put in O(1) average time. Before choosing data structures, what clarifying questions would you ask?",
+	examples: LEETCODE_EXAMPLES,
+};
+
 pub fn scenario_spec(id: ScenarioId) -> &'static ScenarioMissionSpec {
 	match id {
 		ScenarioId::SmallTalk => &SMALL_TALK_SPEC,
@@ -341,6 +404,7 @@ pub fn scenario_spec(id: ScenarioId) -> &'static ScenarioMissionSpec {
 		ScenarioId::Standup => &STANDUP_SPEC,
 		ScenarioId::Debate => &DEBATE_SPEC,
 		ScenarioId::Circumlocution => &CIRCUMLOCUTION_SPEC,
+		ScenarioId::LeetCode => &LEETCODE_SPEC,
 	}
 }
 
@@ -407,11 +471,63 @@ pub fn advance_stage(current: TurnLearningStage, event: LearningStageEvent) -> T
 #[derive(Debug, Clone)]
 pub struct SessionMission {
 	pub scenario_id: Option<ScenarioId>,
+	pub sub_scenario_id: Option<&'static str>,
+	pub leetcode_problem: Option<ResolvedLeetCodeProblem>,
+	pub leetcode_style: LeetCodeInterviewStyle,
+	pub scenario_directive: Option<String>,
 	pub custom_title: Option<String>,
 	pub starter_question: String,
 	pub target_turns: u8,
 	pub extra_turns_added: u8,
 	pub targets: Vec<TargetPhrase>,
+}
+
+fn build_target_phrases(
+	examples: &[WorkedExample],
+	locale: UiLocale,
+	due_reviews: &[ReviewItem],
+) -> Vec<TargetPhrase> {
+	let mut seen = HashSet::new();
+	let mut targets = Vec::with_capacity(examples.len() + 2);
+
+	for ex in examples {
+		seen.insert(ex.phrase.to_ascii_lowercase());
+		targets.push(TargetPhrase {
+			phrase: ex.phrase.to_string(),
+			example_sentence: ex.example_sentence.to_string(),
+			hint: ex.meaning.get(locale).to_string(),
+			is_fsrs_review: false,
+			hit_turn_ids: Vec::new(),
+		});
+	}
+
+	let mut added_reviews = 0usize;
+	for item in due_reviews {
+		if added_reviews >= 2 {
+			break;
+		}
+		let Some(raw_phrase) = item
+			.key
+			.strip_prefix("collocation:")
+			.or_else(|| item.key.strip_prefix("word:"))
+		else {
+			continue;
+		};
+		let phrase = raw_phrase.trim();
+		if phrase.is_empty() || !seen.insert(phrase.to_ascii_lowercase()) {
+			continue;
+		}
+		targets.push(TargetPhrase {
+			phrase: phrase.to_string(),
+			example_sentence: item.examples.first().cloned().unwrap_or_default(),
+			hint: item.prompt_hint.clone(),
+			is_fsrs_review: true,
+			hit_turn_ids: Vec::new(),
+		});
+		added_reviews += 1;
+	}
+
+	targets
 }
 
 impl SessionMission {
@@ -421,55 +537,99 @@ impl SessionMission {
 		target_turns: u8,
 		due_reviews: &[ReviewItem],
 	) -> Self {
+		if id == ScenarioId::LeetCode {
+			return Self::for_leetcode(
+				default_leetcode_problem(),
+				LeetCodeInterviewStyle::default(),
+				locale,
+				target_turns,
+				due_reviews,
+			);
+		}
+		if let Some(sub) = default_sub_scenario(id) {
+			return Self::for_sub_scenario(sub, locale, target_turns, due_reviews);
+		}
 		let spec = scenario_spec(id);
-		let mut seen = HashSet::new();
-		let mut targets = Vec::with_capacity(spec.examples.len() + 2);
-
-		for ex in spec.examples {
-			seen.insert(ex.phrase.to_ascii_lowercase());
-			targets.push(TargetPhrase {
-				phrase: ex.phrase.to_string(),
-				example_sentence: ex.example_sentence.to_string(),
-				hint: ex.meaning.get(locale).to_string(),
-				is_fsrs_review: false,
-				hit_turn_ids: Vec::new(),
-			});
-		}
-
-		let mut added_reviews = 0usize;
-		for item in due_reviews {
-			if added_reviews >= 2 {
-				break;
-			}
-			let Some(raw_phrase) = item
-				.key
-				.strip_prefix("collocation:")
-				.or_else(|| item.key.strip_prefix("word:"))
-			else {
-				continue;
-			};
-			let phrase = raw_phrase.trim();
-			if phrase.is_empty() || !seen.insert(phrase.to_ascii_lowercase()) {
-				continue;
-			}
-			targets.push(TargetPhrase {
-				phrase: phrase.to_string(),
-				example_sentence: item.examples.first().cloned().unwrap_or_default(),
-				hint: item.prompt_hint.clone(),
-				is_fsrs_review: true,
-				hit_turn_ids: Vec::new(),
-			});
-			added_reviews += 1;
-		}
-
 		Self {
 			scenario_id: Some(id),
+			sub_scenario_id: None,
+			leetcode_problem: None,
+			leetcode_style: LeetCodeInterviewStyle::default(),
+			scenario_directive: None,
 			custom_title: None,
 			starter_question: spec.starter_question.to_string(),
 			target_turns: target_turns.max(1),
 			extra_turns_added: 0,
-			targets,
+			targets: build_target_phrases(spec.examples, locale, due_reviews),
 		}
+	}
+
+	pub fn for_sub_scenario(
+		sub: &'static SubScenarioSpec,
+		locale: UiLocale,
+		target_turns: u8,
+		due_reviews: &[ReviewItem],
+	) -> Self {
+		Self {
+			scenario_id: Some(sub.category),
+			sub_scenario_id: Some(sub.id),
+			leetcode_problem: None,
+			leetcode_style: LeetCodeInterviewStyle::default(),
+			scenario_directive: Some(sub.interlocutor_role.to_string()),
+			custom_title: None,
+			starter_question: sub.starter_question.to_string(),
+			target_turns: target_turns.max(1),
+			extra_turns_added: 0,
+			targets: build_target_phrases(sub.examples, locale, due_reviews),
+		}
+	}
+
+	pub fn for_leetcode(
+		problem: ResolvedLeetCodeProblem,
+		style: LeetCodeInterviewStyle,
+		locale: UiLocale,
+		target_turns: u8,
+		due_reviews: &[ReviewItem],
+	) -> Self {
+		let examples = problem.examples();
+		let directive = build_leetcode_interviewer_directive(&problem, style);
+		let starter = problem.starter_question.clone();
+		Self {
+			scenario_id: Some(ScenarioId::LeetCode),
+			sub_scenario_id: None,
+			leetcode_problem: Some(problem),
+			leetcode_style: style,
+			scenario_directive: Some(directive),
+			custom_title: None,
+			starter_question: starter,
+			target_turns: target_turns.max(1),
+			extra_turns_added: 0,
+			targets: build_target_phrases(examples, locale, due_reviews),
+		}
+	}
+
+	pub fn for_saved_scenario(
+		scenario_str: &str,
+		locale: UiLocale,
+		target_turns: u8,
+		due_reviews: &[ReviewItem],
+	) -> Self {
+		if let Some((problem, style)) = parse_leetcode_scenario_tag(scenario_str) {
+			return Self::for_leetcode(problem, style, locale, target_turns, due_reviews);
+		}
+		if let Some(sub) = parse_sub_scenario_tag(scenario_str) {
+			return Self::for_sub_scenario(sub, locale, target_turns, due_reviews);
+		}
+		let lower = scenario_str.to_ascii_lowercase();
+		let id = ScenarioId::ALL
+			.iter()
+			.copied()
+			.find(|id| {
+				scenario_str.eq_ignore_ascii_case(id.english_prompt_desc())
+					|| lower.contains(id.slug())
+			})
+			.unwrap_or(ScenarioId::SmallTalk);
+		Self::for_scenario(id, locale, target_turns, due_reviews)
 	}
 
 	pub fn for_warmup(card: &MaterialCard, target_turns: u8) -> Self {
@@ -491,12 +651,41 @@ impl SessionMission {
 
 		Self {
 			scenario_id: None,
+			sub_scenario_id: None,
+			leetcode_problem: None,
+			leetcode_style: LeetCodeInterviewStyle::default(),
+			scenario_directive: None,
 			custom_title: Some(card.title.clone()),
 			starter_question: card.discussion_prompt.clone(),
 			target_turns: target_turns.max(1),
 			extra_turns_added: 0,
 			targets,
 		}
+	}
+
+	pub fn active_sub_scenario(&self) -> Option<&'static SubScenarioSpec> {
+		let cat = self.scenario_id?;
+		let sub_id = self.sub_scenario_id?;
+		find_sub_scenario(cat, sub_id)
+	}
+
+	pub fn is_technical_interview(&self) -> bool {
+		self.scenario_id == Some(ScenarioId::LeetCode)
+	}
+
+	pub fn scenario_storage_tag(&self) -> String {
+		if let Some(problem) = &self.leetcode_problem {
+			return build_leetcode_scenario_tag(problem, self.leetcode_style);
+		}
+		if let Some(sub) = self.active_sub_scenario() {
+			return build_sub_scenario_tag(sub);
+		}
+		if let Some(id) = self.scenario_id {
+			return id.english_prompt_desc().to_string();
+		}
+		self.custom_title
+			.clone()
+			.unwrap_or_else(|| ScenarioId::SmallTalk.english_prompt_desc().to_string())
 	}
 
 	pub fn effective_target_turns(&self) -> u8 {
@@ -512,16 +701,21 @@ impl SessionMission {
 	}
 
 	pub fn relocalize_hints(&mut self, locale: UiLocale) {
-		let Some(id) = self.scenario_id else {
+		let examples: Option<&[WorkedExample]> = if let Some(problem) = &self.leetcode_problem {
+			Some(problem.examples())
+		} else if let Some(sub) = self.active_sub_scenario() {
+			Some(sub.examples)
+		} else {
+			self.scenario_id.map(|id| scenario_spec(id).examples)
+		};
+		let Some(examples) = examples else {
 			return;
 		};
-		let spec = scenario_spec(id);
 		for target in &mut self.targets {
 			if target.is_fsrs_review {
 				continue;
 			}
-			if let Some(ex) = spec
-				.examples
+			if let Some(ex) = examples
 				.iter()
 				.find(|ex| ex.phrase.eq_ignore_ascii_case(&target.phrase))
 			{
@@ -809,29 +1003,29 @@ mod tests {
 		assert_eq!(mission.targets.iter().filter(|t| t.is_fsrs_review).count(), 2);
 
 		let t1 = TurnId::new_v7();
-		let hits1 = mission.record_utterance(t1, "I've been CUTTING down on caffeine lately!");
-		assert_eq!(hits1, vec!["cut down on".to_string()]);
+		let hits1 = mission.record_utterance(t1, "I finally SWITCHED off on Sunday!");
+		assert_eq!(hits1, vec!["switch off".to_string()]);
 		assert_eq!(mission.used_target_count(), 1);
 
-		let dup = mission.record_utterance(t1, "Still cutting down on caffeine.");
+		let dup = mission.record_utterance(t1, "Still switching off on Sunday.");
 		assert!(dup.is_empty());
-		let cut_target = mission
+		let switch_target = mission
 			.targets
 			.iter()
-			.find(|t| t.phrase == "cut down on")
+			.find(|t| t.phrase == "switch off")
 			.unwrap();
-		assert_eq!(cut_target.hit_turn_ids, vec![t1]);
+		assert_eq!(switch_target.hit_turn_ids, vec![t1]);
 
 		let t2 = TurnId::new_v7();
-		let hits2 = mission.record_utterance(t2, "I like to wind down and also work remotely.");
+		let hits2 = mission.record_utterance(t2, "We played it by ear and I also work remotely.");
 		assert_eq!(
 			hits2,
-			vec!["wind down".to_string(), "work remotely".to_string()]
+			vec!["play it by ear".to_string(), "work remotely".to_string()]
 		);
 		assert_eq!(mission.used_target_count(), 3);
 
 		let t3 = TurnId::new_v7();
-		let no_false_pos = mission.record_utterance(t3, "I cut the paper yesterday.");
+		let no_false_pos = mission.record_utterance(t3, "I flipped the switch yesterday.");
 		assert!(no_false_pos.is_empty());
 	}
 
@@ -870,17 +1064,20 @@ mod tests {
 	fn relocalize_hints_updates_scenario_hints_without_losing_hits() {
 		let reviews = vec![sample_review("collocation:keep in touch", "custom fsrs hint", "")];
 		let mut mission = SessionMission::for_scenario(ScenarioId::Debate, UiLocale::ZhTw, 5, &reviews);
+		let first_phrase = mission.targets[0].phrase.clone();
 		let t1 = TurnId::new_v7();
-		mission.record_utterance(t1, "That's a fair point, we need to strike a balance.");
-		assert_eq!(mission.used_target_count(), 2);
+		mission.record_utterance(t1, &format!("I think {first_phrase} is key here."));
+		assert!(mission.used_target_count() >= 1);
 
 		mission.relocalize_hints(UiLocale::En);
-		let fair = mission.targets.iter().find(|t| t.phrase == "fair point").unwrap();
-		assert_eq!(fair.hit_turn_ids, vec![t1]);
-		assert_eq!(
-			fair.hint,
-			scenario_spec(ScenarioId::Debate).examples[0].meaning.get(UiLocale::En)
-		);
+		let first = mission.targets.iter().find(|t| t.phrase == first_phrase).unwrap();
+		assert_eq!(first.hit_turn_ids, vec![t1]);
+		let expected_en = default_sub_scenario(ScenarioId::Debate)
+			.unwrap()
+			.examples[0]
+			.meaning
+			.get(UiLocale::En);
+		assert_eq!(first.hint, expected_en);
 		let fsrs = mission
 			.targets
 			.iter()
@@ -890,14 +1087,47 @@ mod tests {
 	}
 
 	#[test]
+	fn saved_scenario_restores_sub_scenario_and_leetcode_missions() {
+		let lunch = find_sub_scenario(ScenarioId::SmallTalk, "lunch_food_spot").unwrap();
+		let mission = SessionMission::for_sub_scenario(lunch, UiLocale::ZhTw, 5, &[]);
+		let tag = mission.scenario_storage_tag();
+		let restored = SessionMission::for_saved_scenario(&tag, UiLocale::En, 5, &[]);
+		assert_eq!(restored.scenario_id, Some(ScenarioId::SmallTalk));
+		assert_eq!(restored.sub_scenario_id, Some("lunch_food_spot"));
+		assert!(restored.scenario_directive.is_some());
+		assert!(!restored.is_technical_interview());
+
+		let lc_custom = crate::leetcode::resolve_leetcode_input("560 Subarray Sum Equals K");
+		let lc_mission = SessionMission::for_leetcode(
+			lc_custom,
+			LeetCodeInterviewStyle::BarRaiser,
+			UiLocale::ZhTw,
+			5,
+			&[],
+		);
+		assert!(lc_mission.is_technical_interview());
+		let lc_tag = lc_mission.scenario_storage_tag();
+		let lc_restored = SessionMission::for_saved_scenario(&lc_tag, UiLocale::En, 5, &[]);
+		assert_eq!(lc_restored.scenario_id, Some(ScenarioId::LeetCode));
+		assert_eq!(lc_restored.leetcode_style, LeetCodeInterviewStyle::BarRaiser);
+		assert_eq!(
+			lc_restored.leetcode_problem.as_ref().map(|p| p.number),
+			Some(Some(560))
+		);
+		assert!(lc_restored.scenario_directive.as_deref().unwrap_or("").contains("560"));
+	}
+
+	#[test]
 	fn build_session_summary_aggregates_progress_pronunciation_and_takeaways() {
 		let mut mission = SessionMission::for_scenario(ScenarioId::Standup, UiLocale::En, 2, &[]);
 		let sid = SessionId::new_v7();
 		let t1 = TurnId::new_v7();
 		let t2 = TurnId::new_v7();
 		let a1 = TurnId::new_v7();
-		mission.record_utterance(t1, "We are on track to finish today.");
-		mission.record_utterance(t2, "I ran into a timeout bug.");
+		let p1 = mission.targets[0].phrase.clone();
+		let p2 = mission.targets[1].phrase.clone();
+		mission.record_utterance(t1, &format!("Yesterday we managed to {p1} before lunch."));
+		mission.record_utterance(t2, &format!("Today I need to {p2} on the auth service."));
 
 		let turns = vec![
 			TurnRecord {

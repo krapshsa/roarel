@@ -14,7 +14,7 @@ use roarel_pipeline::i18n::{self, Strings};
 use roarel_pipeline::pipeline::{
 	CoachOrchestrator, PipelineEvent, RetryDrillOutcome, ReviewDrillOutcome, WordDrillOutcome,
 };
-use roarel_pipeline::sidebar::{self, TimeBucket, infer_scenario_id};
+use roarel_pipeline::sidebar::{self, TimeBucket};
 use roarel_domain::articulation::{WordArticulationPlan, lookup_articulation_for_accent};
 use roarel_domain::config::{TargetAccent, TurnModeConfig, UiLocale};
 use roarel_domain::diff::{DiffOp, diff_words};
@@ -27,11 +27,20 @@ use roarel_domain::learning::{
 	LearningStageEvent, ScenarioId, SessionMission, TurnLearningStage, advance_stage,
 	build_session_summary, scenario_spec,
 };
+use roarel_domain::leetcode::{
+	CURATED_LEETCODE_PROBLEMS, LEETCODE_INTERVIEW_STAGES, LeetCodeDifficulty,
+	LeetCodeInterviewStyle, ResolvedLeetCodeProblem, build_leetcode_scenario_tag,
+	default_leetcode_problem, pick_random_curated, problem_from_spec, resolve_leetcode_input,
+};
 use roarel_domain::models::{
 	AnalysisStatus, CoachDiagnosis, MaterialCard, Millis, ReviewItem, ReviewItemId, SessionId,
 	SessionSummary, TrafficLight, TurnId, TurnRecord, TurnRole, UserSettings, WordTiming,
 };
 use roarel_domain::prosody::ShadowingOverlay;
+use roarel_domain::scenarios::{
+	SubScenarioSpec, build_sub_scenario_tag, default_sub_scenario, find_sub_scenario,
+	next_random_sub_scenario, sub_scenarios_for,
+};
 use roarel_domain::turn_fsm::TurnState;
 use roarel_providers::assets::{
 	AssetGroupStatus, AssetInstallState, BootstrapInventory, BootstrapPhase, BootstrapProgress,
@@ -48,7 +57,7 @@ use gpui::{
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static APP_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
 	Arc::new(Image::from_bytes(
@@ -382,6 +391,13 @@ pub struct SpeakingCoachView {
 	settings: UserSettings,
 	has_audio_hw: bool,
 	scenario_id: ScenarioId,
+	sub_scenario_id: Option<&'static str>,
+	leetcode_input: TextInputState,
+	leetcode_input_focus: FocusHandle,
+	leetcode_problem: ResolvedLeetCodeProblem,
+	leetcode_style: LeetCodeInterviewStyle,
+	leetcode_difficulty_filter: Option<LeetCodeDifficulty>,
+	shuffle_counter: u64,
 	mission: SessionMission,
 	turns: Vec<TurnRecord>,
 	streaming_assistant: Option<(TurnId, String)>,
@@ -454,13 +470,21 @@ impl SpeakingCoachView {
 		let past_sessions = orchestrator.list_sessions(50);
 		let all_due_review_count = orchestrator.count_all_due_review_items();
 		let due_reviews = orchestrator.list_due_review_items(6);
-		let scenario_id = infer_scenario_id(&orchestrator.profile().scenario);
-		let mut mission = SessionMission::for_scenario(
-			scenario_id,
+		let mut mission = SessionMission::for_saved_scenario(
+			&orchestrator.profile().scenario,
 			locale,
 			settings.mission_target_turns,
 			&due_reviews,
 		);
+		let scenario_id = mission.scenario_id.unwrap_or(ScenarioId::SmallTalk);
+		let sub_scenario_id = mission
+			.sub_scenario_id
+			.or_else(|| default_sub_scenario(scenario_id).map(|s| s.id));
+		let leetcode_problem = mission
+			.leetcode_problem
+			.clone()
+			.unwrap_or_else(default_leetcode_problem);
+		let leetcode_style = mission.leetcode_style;
 		for turn in &turns {
 			if turn.role == TurnRole::User {
 				mission.record_utterance(turn.turn_id, &turn.fast_transcript);
@@ -469,6 +493,8 @@ impl SpeakingCoachView {
 		orchestrator.set_mission_context(
 			mission.effective_target_turns(),
 			mission.targets.iter().map(|t| t.phrase.clone()).collect(),
+			mission.scenario_directive.clone(),
+			mission.is_technical_interview(),
 		);
 
 		let mut cards_by_turn = HashMap::new();
@@ -501,6 +527,7 @@ impl SpeakingCoachView {
 
 		let root_focus = cx.focus_handle();
 		let composer_focus = cx.focus_handle();
+		let leetcode_input_focus = cx.focus_handle();
 		window.focus(&root_focus, cx);
 
 		let (update_tx, update_rx) = mpsc::channel();
@@ -563,6 +590,13 @@ impl SpeakingCoachView {
 			settings,
 			has_audio_hw,
 			scenario_id,
+			sub_scenario_id,
+			leetcode_input: TextInputState::new(),
+			leetcode_input_focus,
+			leetcode_problem,
+			leetcode_style,
+			leetcode_difficulty_filter: None,
+			shuffle_counter: 0,
 			mission,
 			turns,
 			streaming_assistant: None,
@@ -674,9 +708,26 @@ impl SpeakingCoachView {
 			.unwrap_or(1)
 	}
 
+	fn next_shuffle_seed(&mut self) -> u64 {
+		self.shuffle_counter = self.shuffle_counter.wrapping_add(1);
+		let nanos = SystemTime::now()
+			.duration_since(UNIX_EPOCH)
+			.map(|d| d.as_nanos() as u64)
+			.unwrap_or(0);
+		self.shuffle_counter ^ nanos
+	}
+
 	fn mission_title(&self) -> SharedString {
 		if let Some(custom) = &self.mission.custom_title {
 			SharedString::from(custom.clone())
+		} else if let Some(problem) = &self.mission.leetcode_problem {
+			SharedString::from(format!("LeetCode · {}", problem.display_label()))
+		} else if let Some(sub) = self.mission.active_sub_scenario() {
+			SharedString::from(format!(
+				"{} · {}",
+				scenario_spec(sub.category).title.get(self.locale()),
+				sub.title.get(self.locale())
+			))
 		} else {
 			let id = self.mission.scenario_id.unwrap_or(self.scenario_id);
 			SharedString::from(scenario_spec(id).title.get(self.locale()))
@@ -691,6 +742,8 @@ impl SpeakingCoachView {
 				.iter()
 				.map(|t| t.phrase.clone())
 				.collect(),
+			self.mission.scenario_directive.clone(),
+			self.mission.is_technical_interview(),
 		);
 	}
 
@@ -1057,25 +1110,186 @@ impl SpeakingCoachView {
 
 	fn rebuild_scenario_mission(&mut self) {
 		let due_reviews = self.orchestrator.list_due_review_items(6);
-		self.mission = SessionMission::for_scenario(
-			self.scenario_id,
+		if self.scenario_id == ScenarioId::LeetCode {
+			self.mission = SessionMission::for_leetcode(
+				self.leetcode_problem.clone(),
+				self.leetcode_style,
+				self.settings.ui_locale,
+				self.settings.mission_target_turns,
+				&due_reviews,
+			);
+		} else if let Some(sub) = self
+			.sub_scenario_id
+			.and_then(|sid| find_sub_scenario(self.scenario_id, sid))
+			.or_else(|| default_sub_scenario(self.scenario_id))
+		{
+			self.sub_scenario_id = Some(sub.id);
+			self.mission = SessionMission::for_sub_scenario(
+				sub,
+				self.settings.ui_locale,
+				self.settings.mission_target_turns,
+				&due_reviews,
+			);
+		} else {
+			self.mission = SessionMission::for_scenario(
+				self.scenario_id,
+				self.settings.ui_locale,
+				self.settings.mission_target_turns,
+				&due_reviews,
+			);
+		}
+		self.orchestrator
+			.set_scenario(self.mission.scenario_storage_tag());
+		self.sync_mission_context();
+	}
+
+	fn restore_mission_from_saved_scenario(&mut self) {
+		let due_reviews = self.orchestrator.list_due_review_items(6);
+		let saved_scenario = self.orchestrator.profile().scenario;
+		let mut mission = SessionMission::for_saved_scenario(
+			&saved_scenario,
 			self.settings.ui_locale,
 			self.settings.mission_target_turns,
 			&due_reviews,
 		);
+		self.scenario_id = mission.scenario_id.unwrap_or(ScenarioId::SmallTalk);
+		if self.scenario_id != ScenarioId::LeetCode {
+			self.sub_scenario_id = mission
+				.sub_scenario_id
+				.or_else(|| default_sub_scenario(self.scenario_id).map(|s| s.id));
+		}
+		if let Some(problem) = &mission.leetcode_problem {
+			self.leetcode_problem = problem.clone();
+			self.leetcode_style = mission.leetcode_style;
+		}
+		for turn in &self.turns {
+			if turn.role == TurnRole::User {
+				mission.record_utterance(turn.turn_id, &turn.fast_transcript);
+			}
+		}
+		self.mission = mission;
 		self.sync_mission_context();
 	}
 
 	fn select_scenario(&mut self, id: ScenarioId, cx: &mut Context<Self>) {
 		self.scenario_id = id;
-		self.orchestrator
-			.set_scenario(id.english_prompt_desc().to_string());
+		if id != ScenarioId::LeetCode {
+			self.sub_scenario_id = self
+				.sub_scenario_id
+				.and_then(|sid| find_sub_scenario(id, sid))
+				.map(|s| s.id)
+				.or_else(|| default_sub_scenario(id).map(|s| s.id));
+		}
 		if self.turns.is_empty() {
 			self.rebuild_scenario_mission();
+		} else {
+			let tag = if id == ScenarioId::LeetCode {
+				build_leetcode_scenario_tag(&self.leetcode_problem, self.leetcode_style)
+			} else if let Some(sub) = self
+				.sub_scenario_id
+				.and_then(|sid| find_sub_scenario(id, sid))
+			{
+				build_sub_scenario_tag(sub)
+			} else {
+				id.english_prompt_desc().to_string()
+			};
+			self.orchestrator.set_scenario(tag);
 		}
 		self.refresh_sessions_list();
-		let title = scenario_spec(id).title.get(self.locale());
-		self.status_banner = SharedString::from(i18n::fmt_scenario_status(self.locale(), title));
+		self.status_banner = SharedString::from(if id == ScenarioId::LeetCode {
+			i18n::fmt_leetcode_status(self.locale(), &self.leetcode_problem.display_label())
+		} else {
+			let title = scenario_spec(id).title.get(self.locale());
+			i18n::fmt_scenario_status(self.locale(), title)
+		});
+		cx.notify();
+	}
+
+	fn select_sub_scenario(&mut self, sub: &'static SubScenarioSpec, cx: &mut Context<Self>) {
+		self.scenario_id = sub.category;
+		self.sub_scenario_id = Some(sub.id);
+		if self.turns.is_empty() {
+			self.rebuild_scenario_mission();
+		} else {
+			self.orchestrator.set_scenario(build_sub_scenario_tag(sub));
+		}
+		self.refresh_sessions_list();
+		let label = format!(
+			"{} · {}",
+			scenario_spec(sub.category).title.get(self.locale()),
+			sub.title.get(self.locale())
+		);
+		self.status_banner = SharedString::from(i18n::fmt_scenario_status(self.locale(), &label));
+		cx.notify();
+	}
+
+	fn shuffle_sub_scenario(&mut self, cx: &mut Context<Self>) {
+		let seed = self.next_shuffle_seed();
+		if let Some(next) = next_random_sub_scenario(self.scenario_id, self.sub_scenario_id, seed)
+		{
+			self.select_sub_scenario(next, cx);
+		}
+	}
+
+	fn apply_leetcode_problem(
+		&mut self,
+		problem: ResolvedLeetCodeProblem,
+		sync_input_text: bool,
+		cx: &mut Context<Self>,
+	) {
+		self.scenario_id = ScenarioId::LeetCode;
+		if sync_input_text {
+			self.leetcode_input.clear();
+			self.leetcode_input.insert_str(&problem.display_label());
+		}
+		self.leetcode_problem = problem;
+		if self.turns.is_empty() {
+			self.rebuild_scenario_mission();
+		} else {
+			self.orchestrator.set_scenario(build_leetcode_scenario_tag(
+				&self.leetcode_problem,
+				self.leetcode_style,
+			));
+		}
+		self.refresh_sessions_list();
+		self.status_banner = SharedString::from(i18n::fmt_leetcode_status(
+			self.locale(),
+			&self.leetcode_problem.display_label(),
+		));
+		cx.notify();
+	}
+
+	fn apply_leetcode_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		let problem = resolve_leetcode_input(self.leetcode_input.text());
+		self.apply_leetcode_problem(problem, false, cx);
+		window.focus(&self.root_focus, cx);
+	}
+
+	fn pick_random_leetcode(&mut self, cx: &mut Context<Self>) {
+		let seed = self.next_shuffle_seed();
+		let (idx, spec) = pick_random_curated(
+			self.leetcode_problem.number,
+			self.leetcode_difficulty_filter,
+			seed,
+		);
+		let problem = problem_from_spec(spec, idx);
+		self.apply_leetcode_problem(problem, true, cx);
+	}
+
+	fn set_leetcode_style(&mut self, style: LeetCodeInterviewStyle, cx: &mut Context<Self>) {
+		self.leetcode_style = style;
+		if self.scenario_id == ScenarioId::LeetCode && self.turns.is_empty() {
+			self.rebuild_scenario_mission();
+		}
+		cx.notify();
+	}
+
+	fn set_leetcode_difficulty_filter(
+		&mut self,
+		filter: Option<LeetCodeDifficulty>,
+		cx: &mut Context<Self>,
+	) {
+		self.leetcode_difficulty_filter = filter;
 		cx.notify();
 	}
 
@@ -2065,7 +2279,9 @@ impl SpeakingCoachView {
 				self.stop_demo_playback(cx);
 				return;
 			}
-			if self.composer_focus.is_focused(window) {
+			if self.composer_focus.is_focused(window)
+				|| self.leetcode_input_focus.is_focused(window)
+			{
 				window.focus(&self.root_focus, cx);
 				cx.notify();
 				return;
@@ -2123,6 +2339,17 @@ impl SpeakingCoachView {
 			return;
 		}
 
+		if self.leetcode_input_focus.is_focused(window) {
+			if key == "enter" {
+				self.apply_leetcode_input(window, cx);
+				return;
+			}
+			if Self::handle_text_input_key(&mut self.leetcode_input, ev, cx) {
+				cx.notify();
+			}
+			return;
+		}
+
 		if ev.is_held {
 			return;
 		}
@@ -2147,6 +2374,7 @@ impl SpeakingCoachView {
 		if self.active_modal.is_some()
 			|| self.active_page != ActivePage::Chat
 			|| self.composer_focus.is_focused(window)
+			|| self.leetcode_input_focus.is_focused(window)
 		{
 			return;
 		}
@@ -2260,15 +2488,7 @@ impl SpeakingCoachView {
 			if let Some((_new_sid, turns, cards)) = switched {
 				self.reset_session_view_state();
 				self.turns = turns;
-				self.scenario_id = infer_scenario_id(&self.orchestrator.profile().scenario);
-				self.rebuild_scenario_mission();
-				for turn in &self.turns {
-					if turn.role == TurnRole::User {
-						self.mission
-							.record_utterance(turn.turn_id, &turn.fast_transcript);
-					}
-				}
-				self.sync_mission_context();
+				self.restore_mission_from_saved_scenario();
 				self.hydrate_loaded_cards(cards);
 				self.review_drill_outcomes.clear();
 				self.selected_review_id = None;
@@ -2433,15 +2653,7 @@ impl SpeakingCoachView {
 		if let Ok((turns, cards)) = self.orchestrator.switch_to_session(session_id) {
 			self.reset_session_view_state();
 			self.turns = turns;
-			self.scenario_id = infer_scenario_id(&self.orchestrator.profile().scenario);
-			self.rebuild_scenario_mission();
-			for turn in &self.turns {
-				if turn.role == TurnRole::User {
-					self.mission
-						.record_utterance(turn.turn_id, &turn.fast_transcript);
-				}
-			}
-			self.sync_mission_context();
+			self.restore_mission_from_saved_scenario();
 			self.hydrate_loaded_cards(cards);
 			self.refresh_due_review_counts();
 			self.refresh_sessions_list();
@@ -2464,19 +2676,16 @@ impl SpeakingCoachView {
 
 	fn start_new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
 		self.confirm_delete_session_id = None;
-		let scenario = self.scenario_id.english_prompt_desc().to_string();
 		if self.turns.is_empty()
 			&& self.streaming_assistant.is_none()
 			&& self.mission.custom_title.is_none()
 		{
-			self.orchestrator.set_scenario(scenario);
 			self.rebuild_scenario_mission();
 			self.refresh_sessions_list();
 			self.return_to_chat_page(window, cx);
 			return;
 		}
 		if self.orchestrator.start_new_session().is_ok() {
-			self.orchestrator.set_scenario(scenario);
 			self.reset_session_view_state();
 			self.rebuild_scenario_mission();
 			self.refresh_due_review_counts();
@@ -3941,10 +4150,383 @@ impl SpeakingCoachView {
 			.into_any_element()
 	}
 
-	fn render_mission_brief(&self, cx: &mut Context<Self>) -> AnyElement {
+	fn render_leetcode_studio(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+		let locale = self.locale();
+		let s = self.strings();
+		let is_focused = self.leetcode_input_focus.is_focused(window);
+		let is_empty = self.leetcode_input.is_empty();
+		let active_problem = self
+			.mission
+			.leetcode_problem
+			.as_ref()
+			.unwrap_or(&self.leetcode_problem);
+
+		let input_display: AnyElement = if is_empty && !is_focused {
+			div()
+				.flex_1()
+				.min_w(px(0.0))
+				.text_sm()
+				.line_height(relative(1.5))
+				.text_color(theme::text_muted())
+				.child(s.leetcode_input_placeholder)
+				.into_any_element()
+		} else {
+			let before = self.leetcode_input.before_cursor().to_string();
+			let after = self.leetcode_input.after_cursor().to_string();
+			let mut line = div()
+				.flex_1()
+				.min_w(px(0.0))
+				.flex()
+				.flex_wrap()
+				.items_center()
+				.text_sm()
+				.line_height(relative(1.5))
+				.text_color(theme::text_primary());
+			if !before.is_empty() {
+				line = line.child(before);
+			}
+			if is_focused {
+				line = line.child(
+					div()
+						.w(px(2.0))
+						.h(px(16.0))
+						.mx(px(1.0))
+						.bg(theme::primary()),
+				);
+			}
+			if !after.is_empty() {
+				line = line.child(after);
+			} else if is_empty && is_focused {
+				line = line.child(
+					div()
+						.text_sm()
+						.text_color(theme::text_muted())
+						.child(s.leetcode_input_placeholder),
+				);
+			}
+			line.into_any_element()
+		};
+
+		let mut input_box = div()
+			.id("leetcode-problem-input")
+			.track_focus(&self.leetcode_input_focus)
+			.flex_1()
+			.min_w(px(220.0))
+			.min_h(px(36.0))
+			.px_3()
+			.py(px(6.0))
+			.rounded_lg()
+			.bg(theme::bg_card())
+			.border_1()
+			.border_color(if is_focused {
+				theme::border_focus()
+			} else {
+				theme::border_default()
+			})
+			.cursor_text()
+			.flex()
+			.items_center()
+			.justify_between()
+			.gap_2()
+			.on_mouse_down(
+				MouseButton::Left,
+				cx.listener(|view, _, window, cx| {
+					window.focus(&view.leetcode_input_focus, cx);
+					cx.notify();
+				}),
+			)
+			.child(input_display);
+
+		if !is_empty {
+			input_box = input_box.child(
+				div()
+					.id("leetcode-input-clear")
+					.px(px(6.0))
+					.py(px(2.0))
+					.rounded_md()
+					.text_xs()
+					.text_color(theme::text_muted())
+					.cursor_pointer()
+					.hover(|st| st.bg(theme::bg_hover()).text_color(theme::text_primary()))
+					.on_mouse_down(MouseButton::Left, |_, _, cx| {
+						cx.stop_propagation();
+					})
+					.on_click(cx.listener(|view, _, window, cx| {
+						cx.stop_propagation();
+						view.leetcode_input.clear();
+						window.focus(&view.leetcode_input_focus, cx);
+						cx.notify();
+					}))
+					.child("×"),
+			);
+		}
+
+		let input_section = div()
+			.w_full()
+			.min_w(px(0.0))
+			.flex()
+			.flex_col()
+			.gap(px(6.0))
+			.child(section_label(s.leetcode_input_label))
+			.child(
+				div()
+					.w_full()
+					.min_w(px(0.0))
+					.flex()
+					.flex_wrap()
+					.items_center()
+					.gap_2()
+					.child(input_box)
+					.child(action_button(
+						"btn-leetcode-apply",
+						s.leetcode_apply_btn,
+						ButtonVariant::Primary,
+						true,
+						cx.listener(|view, _, window, cx| {
+							view.apply_leetcode_input(window, cx);
+						}),
+					))
+					.child(action_button(
+						"btn-leetcode-random",
+						s.leetcode_random_btn,
+						ButtonVariant::Tonal,
+						true,
+						cx.listener(|view, _, _, cx| {
+							view.pick_random_leetcode(cx);
+						}),
+					)),
+			);
+
+		let mut style_pills = div().flex().flex_wrap().items_center().gap(px(6.0));
+		for style in LeetCodeInterviewStyle::ALL {
+			style_pills = style_pills.child(option_pill(
+				SharedString::from(format!("lc-style-{}", style.slug())),
+				style.label(locale),
+				self.leetcode_style == style,
+				cx.listener(move |view, _, _, cx| view.set_leetcode_style(style, cx)),
+			));
+		}
+
+		let style_section = div()
+			.w_full()
+			.min_w(px(0.0))
+			.flex()
+			.flex_col()
+			.gap(px(6.0))
+			.child(
+				div()
+					.w_full()
+					.flex()
+					.flex_wrap()
+					.items_center()
+					.justify_between()
+					.gap_2()
+					.child(section_label(s.leetcode_style_label))
+					.child(style_pills),
+			)
+			.child(
+				div()
+					.text_xs()
+					.line_height(relative(1.5))
+					.text_color(theme::text_muted())
+					.child(self.leetcode_style.description(locale)),
+			);
+
+		let mut diff_filters = div()
+			.flex()
+			.flex_wrap()
+			.items_center()
+			.gap(px(6.0))
+			.child(option_pill(
+				"lc-diff-all",
+				s.leetcode_filter_all,
+				self.leetcode_difficulty_filter.is_none(),
+				cx.listener(|view, _, _, cx| view.set_leetcode_difficulty_filter(None, cx)),
+			));
+		for diff in LeetCodeDifficulty::ALL {
+			diff_filters = diff_filters.child(option_pill(
+				SharedString::from(format!("lc-diff-{}", diff.slug())),
+				diff.label(locale),
+				self.leetcode_difficulty_filter == Some(diff),
+				cx.listener(move |view, _, _, cx| {
+					view.set_leetcode_difficulty_filter(Some(diff), cx);
+				}),
+			));
+		}
+
+		let mut curated_pills = div()
+			.w_full()
+			.min_w(px(0.0))
+			.flex()
+			.flex_wrap()
+			.items_center()
+			.gap(px(6.0));
+		for (idx, spec) in CURATED_LEETCODE_PROBLEMS.iter().enumerate() {
+			if let Some(filter) = self.leetcode_difficulty_filter
+				&& spec.difficulty != filter
+			{
+				continue;
+			}
+			let active = active_problem.curated_index == Some(idx);
+			curated_pills = curated_pills.child(option_pill(
+				SharedString::from(format!("lc-curated-{}", spec.number)),
+				SharedString::from(format!("#{} {}", spec.number, spec.title)),
+				active,
+				cx.listener(move |view, _, _, cx| {
+					view.apply_leetcode_problem(problem_from_spec(spec, idx), true, cx);
+				}),
+			));
+		}
+
+		let curated_section = div()
+			.w_full()
+			.min_w(px(0.0))
+			.flex()
+			.flex_col()
+			.gap_2()
+			.child(
+				div()
+					.w_full()
+					.flex()
+					.flex_wrap()
+					.items_center()
+					.justify_between()
+					.gap_2()
+					.child(section_label(s.leetcode_curated_label))
+					.child(diff_filters),
+			)
+			.child(curated_pills);
+
+		let controls_panel = div()
+			.w_full()
+			.min_w(px(0.0))
+			.p_4()
+			.rounded_xl()
+			.bg(theme::bg_panel())
+			.border_1()
+			.border_color(theme::border_subtle())
+			.flex()
+			.flex_col()
+			.gap_3()
+			.child(input_section)
+			.child(style_section)
+			.child(curated_section);
+
+		let mut meta_pills = div()
+			.flex()
+			.flex_wrap()
+			.items_center()
+			.gap(px(6.0))
+			.child(status_pill(
+				if active_problem.is_curated {
+					s.leetcode_curated_badge
+				} else {
+					s.leetcode_custom_badge
+				},
+				if active_problem.is_curated {
+					StatusTone::Primary
+				} else {
+					StatusTone::Warn
+				},
+				false,
+			));
+		if let Some(diff) = active_problem.difficulty {
+			let tone = match diff {
+				LeetCodeDifficulty::Easy => StatusTone::Good,
+				LeetCodeDifficulty::Medium => StatusTone::Warn,
+				LeetCodeDifficulty::Hard => StatusTone::Bad,
+			};
+			meta_pills = meta_pills.child(status_pill(diff.label(locale), tone, true));
+		}
+		if let Some(pattern) = active_problem.pattern {
+			meta_pills = meta_pills.child(status_pill(
+				pattern.label(locale),
+				StatusTone::Neutral,
+				false,
+			));
+		}
+
+		let mut roadmap_pills = div().flex().flex_wrap().items_center().gap(px(6.0));
+		for stage in LEETCODE_INTERVIEW_STAGES {
+			roadmap_pills = roadmap_pills.child(status_pill(
+				stage.get(locale),
+				StatusTone::Neutral,
+				false,
+			));
+		}
+
+		let problem_card = div()
+			.w_full()
+			.min_w(px(0.0))
+			.p_4()
+			.rounded_xl()
+			.bg(theme::bg_panel())
+			.border_1()
+			.border_color(theme::primary_container_border())
+			.flex()
+			.flex_col()
+			.gap_3()
+			.child(
+				div()
+					.w_full()
+					.flex()
+					.flex_wrap()
+					.items_center()
+					.justify_between()
+					.gap_2()
+					.child(
+						div()
+							.text_xl()
+							.font_weight(FontWeight::SEMIBOLD)
+							.text_color(theme::text_primary())
+							.child(active_problem.display_label()),
+					)
+					.child(meta_pills),
+			)
+			.child(
+				div()
+					.w_full()
+					.min_w(px(0.0))
+					.flex()
+					.flex_col()
+					.gap(px(4.0))
+					.child(section_label(s.leetcode_statement_label))
+					.child(
+						div()
+							.text_sm()
+							.line_height(relative(1.6))
+							.text_color(theme::text_primary())
+							.child(active_problem.spoken_statement.clone()),
+					),
+			)
+			.child(
+				div()
+					.w_full()
+					.min_w(px(0.0))
+					.flex()
+					.flex_col()
+					.gap(px(6.0))
+					.child(section_label(s.leetcode_roadmap_label))
+					.child(roadmap_pills),
+			);
+
+		div()
+			.w_full()
+			.min_w(px(0.0))
+			.flex()
+			.flex_col()
+			.gap_3()
+			.child(controls_panel)
+			.child(problem_card)
+			.into_any_element()
+	}
+
+	fn render_mission_brief(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
 		let locale = self.locale();
 		let s = self.strings();
 		let scenario_spec_opt = self.mission.scenario_id.map(scenario_spec);
+		let active_sub = self.mission.active_sub_scenario();
+		let is_leetcode = self.mission.scenario_id == Some(ScenarioId::LeetCode);
 
 		let mut scenario_pills = div().flex().flex_wrap().items_center().gap_2();
 		for id in ScenarioId::ALL {
@@ -4091,28 +4673,6 @@ impl SpeakingCoachView {
 		}
 
 		let starter_for_btn = self.mission.starter_question.clone();
-		let mut title_block = div()
-			.w_full()
-			.min_w(px(0.0))
-			.flex()
-			.flex_col()
-			.gap_1()
-			.child(
-				div()
-					.text_xl()
-					.font_weight(FontWeight::SEMIBOLD)
-					.text_color(theme::text_primary())
-					.child(self.mission_title()),
-			);
-		if let Some(spec) = scenario_spec_opt {
-			title_block = title_block.child(
-				div()
-					.text_sm()
-					.line_height(relative(1.6))
-					.text_color(theme::text_secondary())
-					.child(spec.subtitle.get(locale)),
-			);
-		}
 
 		let mut brief_card = div()
 			.w_full()
@@ -4143,31 +4703,119 @@ impl SpeakingCoachView {
 						false,
 					)),
 			)
-			.child(brief_selectors)
-			.child(title_block);
+			.child(brief_selectors);
 
-		if let Some(spec) = scenario_spec_opt {
-			brief_card = brief_card.child(
-				div()
-					.w_full()
-					.min_w(px(0.0))
-					.p_3()
-					.rounded_xl()
-					.bg(theme::bg_panel())
-					.border_1()
-					.border_color(theme::border_subtle())
-					.flex()
-					.flex_col()
-					.gap(px(4.0))
-					.child(section_label(s.mission_goal_label))
-					.child(
+		if is_leetcode {
+			brief_card = brief_card.child(self.render_leetcode_studio(window, cx));
+		} else {
+			if let Some(cat) = self.mission.scenario_id {
+				let subs = sub_scenarios_for(cat);
+				if !subs.is_empty() {
+					let mut sub_pills = div()
+						.w_full()
+						.min_w(px(0.0))
+						.flex()
+						.flex_wrap()
+						.items_center()
+						.gap(px(6.0));
+					for sub in subs {
+						let is_active = self.mission.sub_scenario_id == Some(sub.id);
+						sub_pills = sub_pills.child(option_pill(
+							SharedString::from(format!("brief-sub-{}", sub.id)),
+							sub.title.get(locale),
+							is_active,
+							cx.listener(move |view, _, _, cx| view.select_sub_scenario(sub, cx)),
+						));
+					}
+					brief_card = brief_card.child(
 						div()
-							.text_sm()
-							.line_height(relative(1.6))
-							.text_color(theme::text_primary())
-							.child(spec.mission_goal.get(locale)),
-					),
-			);
+							.w_full()
+							.min_w(px(0.0))
+							.p_3()
+							.rounded_xl()
+							.bg(theme::bg_panel())
+							.border_1()
+							.border_color(theme::border_subtle())
+							.flex()
+							.flex_col()
+							.gap_2()
+							.child(
+								div()
+									.w_full()
+									.flex()
+									.flex_wrap()
+									.items_center()
+									.justify_between()
+									.gap_2()
+									.child(section_label(s.brief_sub_scenario_label))
+									.child(action_button(
+										"brief-shuffle",
+										s.brief_shuffle_btn,
+										ButtonVariant::Tonal,
+										true,
+										cx.listener(|view, _, _, cx| {
+											view.shuffle_sub_scenario(cx);
+										}),
+									)),
+							)
+							.child(sub_pills),
+					);
+				}
+			}
+
+			let subtitle_text = active_sub
+				.map(|sub| sub.subtitle.get(locale))
+				.or_else(|| scenario_spec_opt.map(|spec| spec.subtitle.get(locale)));
+			let mut title_block = div()
+				.w_full()
+				.min_w(px(0.0))
+				.flex()
+				.flex_col()
+				.gap_1()
+				.child(
+					div()
+						.text_xl()
+						.font_weight(FontWeight::SEMIBOLD)
+						.text_color(theme::text_primary())
+						.child(self.mission_title()),
+				);
+			if let Some(sub_text) = subtitle_text {
+				title_block = title_block.child(
+					div()
+						.text_sm()
+						.line_height(relative(1.6))
+						.text_color(theme::text_secondary())
+						.child(sub_text),
+				);
+			}
+			brief_card = brief_card.child(title_block);
+
+			let goal_text = active_sub
+				.map(|sub| sub.mission_goal.get(locale))
+				.or_else(|| scenario_spec_opt.map(|spec| spec.mission_goal.get(locale)));
+			if let Some(goal) = goal_text {
+				brief_card = brief_card.child(
+					div()
+						.w_full()
+						.min_w(px(0.0))
+						.p_3()
+						.rounded_xl()
+						.bg(theme::bg_panel())
+						.border_1()
+						.border_color(theme::border_subtle())
+						.flex()
+						.flex_col()
+						.gap(px(4.0))
+						.child(section_label(s.mission_goal_label))
+						.child(
+							div()
+								.text_sm()
+								.line_height(relative(1.6))
+								.text_color(theme::text_primary())
+								.child(goal),
+						),
+				);
+			}
 		}
 
 		if !self.mission.targets.is_empty() {
@@ -4213,10 +4861,15 @@ impl SpeakingCoachView {
 							.gap_2()
 							.child(action_button(
 								"btn-begin-with-ai",
-								s.begin_with_ai_btn,
+								if is_leetcode {
+									s.leetcode_begin_btn
+								} else {
+									s.begin_with_ai_btn
+								},
 								ButtonVariant::Primary,
 								true,
-								cx.listener(move |view, _, _, cx| {
+								cx.listener(move |view, _, window, cx| {
+									window.focus(&view.root_focus, cx);
 									view.orchestrator
 										.start_mission_opening(starter_for_btn.clone());
 									cx.notify();
@@ -4248,7 +4901,11 @@ impl SpeakingCoachView {
 					.text_xs()
 					.line_height(relative(1.55))
 					.text_color(theme::text_muted())
-					.child(s.mission_tip_body),
+					.child(if is_leetcode {
+						s.leetcode_tip_body
+					} else {
+						s.mission_tip_body
+					}),
 			)
 			.into_any_element()
 	}
@@ -4423,7 +5080,7 @@ impl SpeakingCoachView {
 			.gap_5();
 
 		if self.turns.is_empty() && self.streaming_assistant.is_none() {
-			column = column.child(self.render_mission_brief(cx));
+			column = column.child(self.render_mission_brief(window, cx));
 		}
 
 		for (ti, turn) in self.turns.iter().enumerate() {

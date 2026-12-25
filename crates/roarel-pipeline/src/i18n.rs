@@ -43,6 +43,22 @@ pub struct Strings {
 	pub hero_simulate_btn: &'static str,
 	pub fsrs_review_tag: &'static str,
 	pub active_targets_strip_label: &'static str,
+	pub brief_sub_scenario_label: &'static str,
+	pub brief_shuffle_btn: &'static str,
+	pub brief_context_label: &'static str,
+	pub leetcode_input_label: &'static str,
+	pub leetcode_input_placeholder: &'static str,
+	pub leetcode_apply_btn: &'static str,
+	pub leetcode_random_btn: &'static str,
+	pub leetcode_curated_label: &'static str,
+	pub leetcode_style_label: &'static str,
+	pub leetcode_roadmap_label: &'static str,
+	pub leetcode_statement_label: &'static str,
+	pub leetcode_custom_badge: &'static str,
+	pub leetcode_curated_badge: &'static str,
+	pub leetcode_filter_all: &'static str,
+	pub leetcode_begin_btn: &'static str,
+	pub leetcode_tip_body: &'static str,
 
 	pub ai_tutor_label: &'static str,
 	pub ai_tutor_speaking: &'static str,
@@ -374,6 +390,22 @@ pub const ZH_TW: Strings = Strings {
 	hero_simulate_btn: "模擬範例回合",
 	fsrs_review_tag: "FSRS 複習",
 	active_targets_strip_label: "本輪目標片語",
+	brief_sub_scenario_label: "選擇子情境",
+	brief_shuffle_btn: "隨機換題",
+	brief_context_label: "情境背景",
+	leetcode_input_label: "指定 LeetCode 題目（題號、題名或自訂題目）",
+	leetcode_input_placeholder: "輸入題號或題名，例如 146、LRU Cache、560 Subarray Sum Equals K...",
+	leetcode_apply_btn: "套用題目",
+	leetcode_random_btn: "盲抽一題",
+	leetcode_curated_label: "精選高頻面試題庫",
+	leetcode_style_label: "面試官風格",
+	leetcode_roadmap_label: "口說技術面試四階段",
+	leetcode_statement_label: "題目重點",
+	leetcode_custom_badge: "自訂 LeetCode 題目",
+	leetcode_curated_badge: "精選題庫",
+	leetcode_filter_all: "全部",
+	leetcode_begin_btn: "由 AI 面試官出題開場",
+	leetcode_tip_body: "像真實白板面試一樣邊想邊講：先確認限制與邊界，再從暴力解推導最佳解與 Big-O 複雜度，最後口頭 dry-run。",
 
 	ai_tutor_label: "AI 導師",
 	ai_tutor_speaking: "AI 導師 · 語音回覆中...",
@@ -705,6 +737,22 @@ pub const ZH_CN: Strings = Strings {
 	hero_simulate_btn: "模拟示例回合",
 	fsrs_review_tag: "FSRS 复习",
 	active_targets_strip_label: "本轮目标表达",
+	brief_sub_scenario_label: "选择子场景",
+	brief_shuffle_btn: "随机换题",
+	brief_context_label: "场景背景",
+	leetcode_input_label: "指定 LeetCode 题目（题号、题名或自定义题目）",
+	leetcode_input_placeholder: "输入题号或题名，例如 146、LRU Cache、560 Subarray Sum Equals K...",
+	leetcode_apply_btn: "应用题目",
+	leetcode_random_btn: "盲抽一题",
+	leetcode_curated_label: "精选高频面试题库",
+	leetcode_style_label: "面试官风格",
+	leetcode_roadmap_label: "口语技术面试四阶段",
+	leetcode_statement_label: "题目要点",
+	leetcode_custom_badge: "自定义 LeetCode 题目",
+	leetcode_curated_badge: "精选题库",
+	leetcode_filter_all: "全部",
+	leetcode_begin_btn: "由 AI 面试官出题开场",
+	leetcode_tip_body: "像真实白板面试一样边想边说：先确认限制与边界，再从暴力解推导最优解与 Big-O 复杂度，最后口头 dry-run。",
 
 	ai_tutor_label: "AI 导师",
 	ai_tutor_speaking: "AI 导师 · 语音回复中...",
@@ -1036,6 +1084,22 @@ pub const EN: Strings = Strings {
 	hero_simulate_btn: "Simulate Turn",
 	fsrs_review_tag: "FSRS Review",
 	active_targets_strip_label: "Target Phrases",
+	brief_sub_scenario_label: "Pick a Sub-Scenario",
+	brief_shuffle_btn: "Shuffle",
+	brief_context_label: "Scene & Stakes",
+	leetcode_input_label: "LeetCode Problem (number, title, or custom prompt)",
+	leetcode_input_placeholder: "Type a number or title, e.g. 146, LRU Cache, 560 Subarray Sum Equals K...",
+	leetcode_apply_btn: "Use Problem",
+	leetcode_random_btn: "Random LC",
+	leetcode_curated_label: "Curated Interview Classics",
+	leetcode_style_label: "Interviewer Style",
+	leetcode_roadmap_label: "Technical Interview Arc",
+	leetcode_statement_label: "Problem Brief",
+	leetcode_custom_badge: "Custom Problem",
+	leetcode_curated_badge: "Curated",
+	leetcode_filter_all: "All",
+	leetcode_begin_btn: "Start Technical Interview",
+	leetcode_tip_body: "Think aloud like a real coding interview: clarify constraints first, evolve brute force to optimal with Big-O complexity, then dry-run edge cases.",
 
 	ai_tutor_label: "AI Tutor",
 	ai_tutor_speaking: "AI Tutor · speaking...",
@@ -1635,6 +1699,14 @@ pub fn fmt_scenario_status(locale: UiLocale, title: &str) -> String {
 	}
 }
 
+pub fn fmt_leetcode_status(locale: UiLocale, problem_label: &str) -> String {
+	match locale {
+		UiLocale::ZhTw => format!("已載入 LeetCode 面試題：{problem_label}"),
+		UiLocale::ZhCn => format!("已加载 LeetCode 面试题：{problem_label}"),
+		UiLocale::En => format!("LeetCode Interview: {problem_label}"),
+	}
+}
+
 pub fn fmt_topic_active_status(locale: UiLocale, title: &str) -> String {
 	match locale {
 		UiLocale::ZhTw => format!("已啟用主題：{title}"),
@@ -2015,6 +2087,22 @@ mod tests {
 			("hero_simulate_btn", s.hero_simulate_btn),
 			("fsrs_review_tag", s.fsrs_review_tag),
 			("active_targets_strip_label", s.active_targets_strip_label),
+			("brief_sub_scenario_label", s.brief_sub_scenario_label),
+			("brief_shuffle_btn", s.brief_shuffle_btn),
+			("brief_context_label", s.brief_context_label),
+			("leetcode_input_label", s.leetcode_input_label),
+			("leetcode_input_placeholder", s.leetcode_input_placeholder),
+			("leetcode_apply_btn", s.leetcode_apply_btn),
+			("leetcode_random_btn", s.leetcode_random_btn),
+			("leetcode_curated_label", s.leetcode_curated_label),
+			("leetcode_style_label", s.leetcode_style_label),
+			("leetcode_roadmap_label", s.leetcode_roadmap_label),
+			("leetcode_statement_label", s.leetcode_statement_label),
+			("leetcode_custom_badge", s.leetcode_custom_badge),
+			("leetcode_curated_badge", s.leetcode_curated_badge),
+			("leetcode_filter_all", s.leetcode_filter_all),
+			("leetcode_begin_btn", s.leetcode_begin_btn),
+			("leetcode_tip_body", s.leetcode_tip_body),
 			("ai_tutor_label", s.ai_tutor_label),
 			("ai_tutor_speaking", s.ai_tutor_speaking),
 			("ai_tutor_replay_btn", s.ai_tutor_replay_btn),
@@ -2515,6 +2603,18 @@ mod tests {
 			"Target accent switched to British (UK RP)"
 		);
 		assert_eq!(fmt_scenario_status(UiLocale::En, "Interview"), "Scenario: Interview");
+		assert_eq!(
+			fmt_leetcode_status(UiLocale::ZhTw, "#146 LRU Cache"),
+			"已載入 LeetCode 面試題：#146 LRU Cache"
+		);
+		assert_eq!(
+			fmt_leetcode_status(UiLocale::ZhCn, "#146 LRU Cache"),
+			"已加载 LeetCode 面试题：#146 LRU Cache"
+		);
+		assert_eq!(
+			fmt_leetcode_status(UiLocale::En, "#146 LRU Cache"),
+			"LeetCode Interview: #146 LRU Cache"
+		);
 		assert_eq!(fmt_topic_active_status(UiLocale::ZhTw, "AI News"), "已啟用主題：AI News");
 
 		let phrases = vec!["wind down".to_string(), "pay off".to_string()];

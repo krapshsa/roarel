@@ -1,7 +1,9 @@
 use chrono::{DateTime, Local, NaiveDate};
 use roarel_domain::config::UiLocale;
 use roarel_domain::learning::{ScenarioId, scenario_spec};
+use roarel_domain::leetcode::parse_leetcode_scenario_tag;
 use roarel_domain::models::{SessionId, SessionSummary};
+use roarel_domain::scenarios::parse_sub_scenario_tag;
 
 const MAX_TITLE_CHARS: usize = 40;
 
@@ -22,6 +24,12 @@ pub struct SessionRowView {
 }
 
 pub fn infer_scenario_id(desc: &str) -> ScenarioId {
+	if parse_leetcode_scenario_tag(desc).is_some() {
+		return ScenarioId::LeetCode;
+	}
+	if let Some(sub) = parse_sub_scenario_tag(desc) {
+		return sub.category;
+	}
 	let lower = desc.to_ascii_lowercase();
 	for id in ScenarioId::ALL {
 		if desc.eq_ignore_ascii_case(id.english_prompt_desc()) || lower.contains(id.slug()) {
@@ -80,10 +88,20 @@ pub fn format_session_row(
 		};
 	}
 
-	let scenario_label = scenario_spec(infer_scenario_id(&summary.scenario))
-		.title
-		.get(locale)
-		.to_string();
+	let scenario_label = if let Some((problem, _)) = parse_leetcode_scenario_tag(&summary.scenario) {
+		format!("LeetCode · {}", problem.display_label())
+	} else if let Some(sub) = parse_sub_scenario_tag(&summary.scenario) {
+		format!(
+			"{} · {}",
+			scenario_spec(sub.category).title.get(locale),
+			sub.title.get(locale)
+		)
+	} else {
+		scenario_spec(infer_scenario_id(&summary.scenario))
+			.title
+			.get(locale)
+			.to_string()
+	};
 	let preview = collapse_and_truncate(&summary.first_turn_preview, MAX_TITLE_CHARS);
 	let title = if preview.is_empty() {
 		empty_title.to_string()
@@ -195,7 +213,63 @@ mod tests {
 		);
 		assert_eq!(infer_scenario_id("Quick STANDUP check"), ScenarioId::Standup);
 		assert_eq!(infer_scenario_id("debate practice"), ScenarioId::Debate);
+		assert_eq!(infer_scenario_id("leetcode"), ScenarioId::LeetCode);
+		assert_eq!(
+			infer_scenario_id("[leetcode:146|standard] LeetCode #146 LRU Cache"),
+			ScenarioId::LeetCode
+		);
+		assert_eq!(
+			infer_scenario_id("[leetcode:custom|bar_raiser] LeetCode #560 Subarray Sum Equals K"),
+			ScenarioId::LeetCode
+		);
+		assert_eq!(
+			infer_scenario_id("[small_talk:lunch_food_spot] Lunch & Food Spots"),
+			ScenarioId::SmallTalk
+		);
+		assert_eq!(
+			infer_scenario_id("[interview:prod_outage] Production Outage"),
+			ScenarioId::Interview
+		);
 		assert_eq!(infer_scenario_id("custom unknown topic"), ScenarioId::SmallTalk);
+	}
+
+	#[test]
+	fn format_session_row_formats_leetcode_and_sub_scenario_badges() {
+		let curated_lc = make_summary(
+			1_000,
+			"[leetcode:146|standard] LeetCode #146 LRU Cache",
+			"I would combine a hash map with a doubly linked list.",
+			2,
+		);
+		let curated_row = format_session_row(&curated_lc, UiLocale::ZhTw, "新對話", "熱身素材");
+		assert_eq!(curated_row.scenario_label, "LeetCode · #146 LRU Cache");
+
+		let custom_lc = make_summary(
+			1_000,
+			"[leetcode:custom|bar_raiser] LeetCode #560 Subarray Sum Equals K",
+			"We can track prefix sum frequencies in a hash map.",
+			1,
+		);
+		let custom_row = format_session_row(&custom_lc, UiLocale::En, "New chat", "Warmup");
+		assert_eq!(
+			custom_row.scenario_label,
+			"LeetCode · #560 Subarray Sum Equals K"
+		);
+
+		let sub_scene = make_summary(
+			1_000,
+			"[small_talk:lunch_food_spot] Lunch & Food Spots",
+			"That noodle place down the street really hits the spot.",
+			3,
+		);
+		let sub_tw = format_session_row(&sub_scene, UiLocale::ZhTw, "新對話", "熱身素材");
+		assert_eq!(sub_tw.scenario_label, "日常寒暄 · 午餐與美食踩點");
+
+		let sub_en = format_session_row(&sub_scene, UiLocale::En, "New chat", "Warmup");
+		assert_eq!(
+			sub_en.scenario_label,
+			"Workplace Small Talk · Lunch & Food Spots"
+		);
 	}
 
 	#[test]

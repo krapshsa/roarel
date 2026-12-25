@@ -90,6 +90,34 @@ pub const SPRINT_TOPICS: &[SprintTopic] = &[
 			en: "Structure stance, evidence, and trade-off while keeping stress-timed rhythm under time pressure.",
 		},
 	},
+	SprintTopic {
+		id: "algorithm_walkthrough",
+		title: LocalizedText {
+			zh_tw: "演算法思路 60 秒快講",
+			zh_cn: "算法思路 60 秒快讲",
+			en: "Explain an Algorithm in 60s",
+		},
+		prompt_en: "Pick a classic algorithm or data structure you know well—explain the core intuition, why brute force is slow, and the time/space trade-off.",
+		cue_zh: LocalizedText {
+			zh_tw: "先講直覺核心再帶複雜度，第二、三輪把零散步驟壓縮成俐落的技術口語。",
+			zh_cn: "先讲直觉核心再带复杂度，第二、三轮把零散步骤压缩成利落的技术口语。",
+			en: "Lead with the core intuition before Big-O, then tighten transitions across Rounds 2–3.",
+		},
+	},
+	SprintTopic {
+		id: "architecture_tradeoff",
+		title: LocalizedText {
+			zh_tw: "系統設計權衡快講",
+			zh_cn: "系统设计权衡快讲",
+			en: "System Trade-off Pitch",
+		},
+		prompt_en: "Pitch one real architecture decision—such as caching, queues, or SQL vs. NoSQL—covering the bottleneck, your chosen design, and the downside you accepted.",
+		cue_zh: LocalizedText {
+			zh_tw: "練習「瓶頸 → 取捨方案 → 接受的代價」三段式快講，模擬白板面試與技術評審。",
+			zh_cn: "练习“瓶颈 → 取舍方案 → 接受的代价”三段式快讲，模拟白板面试与技术评审。",
+			en: "Hit bottleneck, chosen design, and accepted downside—just like a real design review.",
+		},
+	},
 ];
 
 impl SprintTopic {

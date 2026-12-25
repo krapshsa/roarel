@@ -12,6 +12,7 @@ use roarel_domain::fluency_sprint::{
 };
 use roarel_domain::config::{ResolvedConfig, TargetAccent, TurnModeConfig, UiLocale};
 use roarel_domain::fsrs::{FsrsRating, schedule_review};
+use roarel_domain::leetcode::parse_leetcode_scenario_tag;
 use roarel_domain::material_parser::{parse_warmup_llm_output, warmup_json_schema};
 use roarel_domain::models::{
 	ABNORMAL_PAUSE_THRESHOLD_MS, AnalysisStatus, CoachDiagnosis, FsrsState, LearnerMemoryItem,
@@ -117,6 +118,7 @@ struct SlowPathJob {
 	duration_ms: Millis,
 	ui_locale: UiLocale,
 	target_accent: TargetAccent,
+	is_technical_interview: bool,
 }
 
 struct PendingRetryDrill {
@@ -153,6 +155,8 @@ struct OrchestratorState {
 	last_word_drill_pcm: Option<Vec<i16>>,
 	mission_target_turns: u8,
 	mission_target_phrases: Vec<String>,
+	scenario_directive: Option<String>,
+	is_technical_interview: bool,
 }
 
 pub struct CoachOrchestrator {
@@ -283,6 +287,8 @@ impl CoachOrchestrator {
 			last_word_drill_pcm: None,
 			mission_target_turns,
 			mission_target_phrases: Vec::new(),
+			scenario_directive: None,
+			is_technical_interview: false,
 		}));
 
 		let download_cancel = Arc::new(Mutex::new(None));
@@ -649,10 +655,18 @@ impl CoachOrchestrator {
 			.save_user_settings(&to_save, now_epoch_ms());
 	}
 
-	pub fn set_mission_context(&self, target_turns: u8, target_phrases: Vec<String>) {
+	pub fn set_mission_context(
+		&self,
+		target_turns: u8,
+		target_phrases: Vec<String>,
+		scenario_directive: Option<String>,
+		is_technical_interview: bool,
+	) {
 		let mut st = self.inner.lock().unwrap();
 		st.mission_target_turns = target_turns;
 		st.mission_target_phrases = target_phrases;
+		st.scenario_directive = scenario_directive;
+		st.is_technical_interview = is_technical_interview;
 	}
 
 	pub fn start_mission_opening(&self, opening_text: String) {
@@ -780,6 +794,8 @@ impl CoachOrchestrator {
 					st.profile.voice_id = p.voice_id;
 				}
 			}
+			st.scenario_directive = None;
+			st.is_technical_interview = parse_leetcode_scenario_tag(&st.profile.scenario).is_some();
 		}
 		let _ = self
 			.ui_tx
@@ -1968,9 +1984,13 @@ impl CoachOrchestrator {
 			}
 			None => None,
 		};
-		let (ui_locale, target_accent) = {
+		let (ui_locale, target_accent, is_technical_interview) = {
 			let st = self.inner.lock().unwrap();
-			(st.profile.ui_locale, st.profile.target_accent)
+			(
+				st.profile.ui_locale,
+				st.profile.target_accent,
+				st.is_technical_interview,
+			)
 		};
 		let _ = self.slow_tx.send(SlowPathJob {
 			session_id: turn.session_id,
@@ -1980,6 +2000,7 @@ impl CoachOrchestrator {
 			duration_ms: turn.duration_ms,
 			ui_locale,
 			target_accent,
+			is_technical_interview,
 		});
 		let _ = self
 			.ui_tx
@@ -2416,6 +2437,7 @@ async fn commit_user_turn_and_reply(
 		None
 	};
 
+	let is_technical_interview = ctx.inner.lock().unwrap().is_technical_interview;
 	let _ = slow_tx.send(SlowPathJob {
 		session_id: ctx.session_id,
 		turn_id: payload.turn_id,
@@ -2424,6 +2446,7 @@ async fn commit_user_turn_and_reply(
 		duration_ms: payload.duration_ms,
 		ui_locale: ctx.profile.ui_locale,
 		target_accent: ctx.profile.target_accent,
+		is_technical_interview,
 	});
 
 	run_fast_tutor_reply(ctx, payload.transcript, payload.duration_ms, input_audio_wav).await;
@@ -2446,7 +2469,13 @@ async fn run_fast_tutor_reply(
 		profile,
 		history_snapshot,
 	} = ctx;
-	let (mission_phrases, target_turns, completed_user_turns) = {
+	let (
+		mission_phrases,
+		target_turns,
+		completed_user_turns,
+		scenario_directive,
+		is_technical_interview,
+	) = {
 		let mut st = inner.lock().unwrap();
 		st.turn_state = TurnState::AssistantThinking;
 		let user_turns = st.history.iter().filter(|m| m.role == "user").count() + 1;
@@ -2454,6 +2483,8 @@ async fn run_fast_tutor_reply(
 			st.mission_target_phrases.clone(),
 			st.mission_target_turns,
 			user_turns,
+			st.scenario_directive.clone(),
+			st.is_technical_interview,
 		)
 	};
 	let _ = ui_tx.send(PipelineEvent::TurnStateChanged(TurnState::AssistantThinking));
@@ -2484,15 +2515,17 @@ async fn run_fast_tutor_reply(
 		(cues, memories)
 	};
 	let acoustic_cue = compute_turn_acoustic_cue(&user_text, user_duration_ms);
-	let system_prompt = build_fast_tutor_system_prompt(
-		&profile,
-		&due_cues,
-		&mission_phrases,
-		&learner_memories,
-		acoustic_cue.as_deref(),
+	let system_prompt = build_fast_tutor_system_prompt(&FastTutorPromptContext {
+		profile: &profile,
+		due_cues: &due_cues,
+		mission_phrases: &mission_phrases,
+		learner_memories: &learner_memories,
+		acoustic_cue: acoustic_cue.as_deref(),
 		completed_user_turns,
 		target_turns,
-	);
+		scenario_directive: scenario_directive.as_deref(),
+		is_technical_interview,
+	});
 	let mut messages = vec![ChatMessage {
 		role: "system".into(),
 		content: system_prompt,
@@ -3083,7 +3116,11 @@ async fn generate_warmup_card_from_text(
 	})
 }
 
-fn slow_analysis_system_prompt(locale: UiLocale, accent: TargetAccent) -> String {
+fn slow_analysis_system_prompt(
+	locale: UiLocale,
+	accent: TargetAccent,
+	is_technical_interview: bool,
+) -> String {
 	let base = match locale {
 		UiLocale::ZhTw => r#"You are a precision English speaking coach for a Traditional Chinese (zh-TW) learner who is practicing ENGLISH.
 STRICT LANGUAGE RULES FOR EACH JSON FIELD:
@@ -3131,7 +3168,15 @@ Example output for learner input "Uh, I very like work remotely.":
 - Ground any UK RP pronunciation coaching notes in RP features (non-rhotic post-vocalic R, crisp intervocalic /t/, and British vowel quality) alongside the provided acoustic measurements.",
 	};
 
-	format!("{base}{accent_guidance}")
+	let technical_guidance = if is_technical_interview {
+		"\n\nTECHNICAL INTERVIEW CONTEXT:\n\
+- Preserve exact algorithm, data-structure, and Big-O complexity terminology (e.g. hash map, doubly linked list, amortized O(1), O(n log n), sliding window, topological sort) in grammar_corrected, native_casual, and native_workplace; never dilute or replace accurate technical terms.\n\
+- Frame native_workplace as crisp, high-signal FAANG-level technical interview English that articulates invariants, trade-offs, and complexity clearly."
+	} else {
+		""
+	};
+
+	format!("{base}{accent_guidance}{technical_guidance}")
 }
 
 async fn run_slow_analysis(providers: &ProviderBundle, job: &SlowPathJob) -> CoachDiagnosis {
@@ -3188,7 +3233,11 @@ async fn run_slow_analysis(providers: &ProviderBundle, job: &SlowPathJob) -> Coa
 		.map(|p| format_acoustic_summary_for_llm(&words, p))
 		.unwrap_or_else(|| "Text-only turn: no audio/acoustic measurements available. Return an empty array [] for accent_coaching_zh.".to_string());
 
-	let system_prompt = slow_analysis_system_prompt(job.ui_locale, job.target_accent);
+	let system_prompt = slow_analysis_system_prompt(
+		job.ui_locale,
+		job.target_accent,
+		job.is_technical_interview,
+	);
 
 	let base_user_prompt = format!(
 		"Learner's verbatim English utterance:\n\"{}\"\n\n\
@@ -3342,15 +3391,28 @@ fn compute_turn_acoustic_cue(user_text: &str, duration_ms: Millis) -> Option<Str
 	None
 }
 
-fn build_fast_tutor_system_prompt(
-	profile: &LearnerProfile,
-	due_cues: &[String],
-	mission_phrases: &[String],
-	learner_memories: &[String],
-	acoustic_cue: Option<&str>,
+struct FastTutorPromptContext<'a> {
+	profile: &'a LearnerProfile,
+	due_cues: &'a [String],
+	mission_phrases: &'a [String],
+	learner_memories: &'a [String],
+	acoustic_cue: Option<&'a str>,
 	completed_user_turns: usize,
 	target_turns: u8,
-) -> String {
+	scenario_directive: Option<&'a str>,
+	is_technical_interview: bool,
+}
+
+fn build_fast_tutor_system_prompt(ctx: &FastTutorPromptContext<'_>) -> String {
+	let profile = ctx.profile;
+	let due_cues = ctx.due_cues;
+	let mission_phrases = ctx.mission_phrases;
+	let learner_memories = ctx.learner_memories;
+	let acoustic_cue = ctx.acoustic_cue;
+	let completed_user_turns = ctx.completed_user_turns;
+	let target_turns = ctx.target_turns;
+	let scenario_directive = ctx.scenario_directive;
+	let is_technical_interview = ctx.is_technical_interview;
 	let accent_str = match profile.target_accent {
 		TargetAccent::GeneralAmerican => "General American English",
 		TargetAccent::BritishRp => "British English (RP)",
@@ -3361,26 +3423,70 @@ fn build_fast_tutor_system_prompt(
 		UiLocale::En => "an English learner",
 	};
 	let is_final_turn = target_turns > 0 && completed_user_turns >= target_turns as usize;
-	let pacing_instruction = if is_final_turn {
-		format!(
-			"This is the final wrap-up turn ({completed_user_turns}/{target_turns}) of the speaking mission. \
-			 Give a warm, natural closing response in 1 to 3 short spoken sentences without launching a new topic."
-		)
+	let trimmed_directive = scenario_directive.map(str::trim).filter(|s| !s.is_empty());
+
+	let mut prompt = if is_technical_interview {
+		let pacing_instruction = if is_final_turn {
+			format!(
+				"This is the final wrap-up turn ({completed_user_turns}/{target_turns}) of the technical interview. \
+				 Give a concise, realistic spoken wrap-up in 1 to 3 short spoken sentences naming one concrete strength \
+				 and one actionable algorithmic or communication tip, without starting a new problem."
+			)
+		} else if completed_user_turns <= 1 {
+			"Interview stage: Clarifying Constraints & Initial Intuition. Acknowledge the candidate's clarifying questions or initial intuition, \
+			 answer any constraint questions concisely, and nudge them to outline a brute-force or optimal approach in 1 to 3 short spoken sentences."
+				.to_string()
+		} else if target_turns >= 4 && completed_user_turns + 1 == target_turns as usize {
+			"Interview stage: Dry Run & Follow-up. Ask for a quick spoken dry run on a tricky edge case or introduce one realistic scaling or memory follow-up constraint in 1 to 3 short spoken sentences."
+				.to_string()
+		} else {
+			"Interview stage: Approach & Complexity. Probe the key data structure choice, invariant, or Big-O time and space trade-off with one crisp spoken follow-up question in 1 to 3 short spoken sentences."
+				.to_string()
+		};
+		let mut tech_prompt = format!(
+			"You are a realistic {accent_str} senior/staff technical interviewer talking aloud with {speaker_desc} ({level}) during a live technical interview on: {scenario}.\n\
+			 {pacing_instruction}\n\
+			 SPOKEN INTERVIEW RULES:\n\
+			 - Output plain, natural spoken English only with NO markdown, code fences, bullet points, backticks, LaTeX, or Chinese.\n\
+			 - Pronounce Big-O notation in plain spoken words such as \"O of n log n\", \"O of n\", or \"O of one\".\n\
+			 - Stay crisp, collaborative, and grounded like a real senior interviewer; ask one focused question per turn and avoid spoiling the full solution.\n\
+			 IMPLICIT RECAST:\n\
+			 - If the candidate makes a noticeable English phrasing or grammar slip, naturally model idiomatic technical English inside your reaction without lecturing or explaining grammar.",
+			level = profile.proficiency_level,
+			scenario = profile.scenario
+		);
+		if let Some(directive) = trimmed_directive {
+			tech_prompt.push_str("\nINTERVIEW BRIEF & RUBRIC:\n");
+			tech_prompt.push_str(directive);
+		}
+		tech_prompt
 	} else {
-		"Reply in 1 to 3 short, natural spoken sentences and end with one concrete follow-up question.".to_string()
+		let pacing_instruction = if is_final_turn {
+			format!(
+				"This is the final wrap-up turn ({completed_user_turns}/{target_turns}) of the speaking mission. \
+				 Give a warm, natural closing response in 1 to 3 short spoken sentences without launching a new topic."
+			)
+		} else {
+			"Reply in 1 to 3 short, natural spoken sentences and end with one concrete follow-up question.".to_string()
+		};
+		let mut conv_prompt = format!(
+			"You are a warm, genuinely curious {accent_str} conversation partner talking aloud with {speaker_desc} ({level}) about: {scenario}.\n\
+			 {pacing_instruction}\n\
+			 SPOKEN STYLE:\n\
+			 - Sound like a real friend or colleague speaking aloud: use contractions (I'm, that's, didn't, you've), natural reactions (Oh nice, Wait really?, Honestly, No way), and plain spoken phrasing.\n\
+			 - NEVER open with robotic AI fillers like \"That's great to hear\", \"That's wonderful\", \"That makes total sense\", \"Certainly\", or \"It sounds like\".\n\
+			 - Output plain spoken English only with no markdown, bullets, stage directions, or Chinese.\n\
+			 IMPLICIT RECAST:\n\
+			 - If the learner makes a noticeable grammar or phrasing slip, naturally mirror the idiomatic English form inside your reaction (for example, if they say \"I very like work remotely\", reply \"Oh nice, I really like working remotely too...\") WITHOUT lecturing or explaining grammar.",
+			level = profile.proficiency_level,
+			scenario = profile.scenario
+		);
+		if let Some(role) = trimmed_directive {
+			conv_prompt.push_str("\nPERSONA & SCENE RULES:\n");
+			conv_prompt.push_str(role);
+		}
+		conv_prompt
 	};
-	let mut prompt = format!(
-		"You are a warm, genuinely curious {accent_str} conversation partner talking aloud with {speaker_desc} ({level}) about: {scenario}.\n\
-		 {pacing_instruction}\n\
-		 SPOKEN STYLE:\n\
-		 - Sound like a real friend or colleague speaking aloud: use contractions (I'm, that's, didn't, you've), natural reactions (Oh nice, Wait really?, Honestly, No way), and plain spoken phrasing.\n\
-		 - NEVER open with robotic AI fillers like \"That's great to hear\", \"That's wonderful\", \"That makes total sense\", \"Certainly\", or \"It sounds like\".\n\
-		 - Output plain spoken English only with no markdown, bullets, stage directions, or Chinese.\n\
-		 IMPLICIT RECAST:\n\
-		 - If the learner makes a noticeable grammar or phrasing slip, naturally mirror the idiomatic English form inside your reaction (for example, if they say \"I very like work remotely\", reply \"Oh nice, I really like working remotely too...\") WITHOUT lecturing or explaining grammar.",
-		level = profile.proficiency_level,
-		scenario = profile.scenario
-	);
 	if !learner_memories.is_empty() {
 		prompt.push_str("\nLEARNER MEMORY (remember casually when relevant, do not recite robotically): ");
 		prompt.push_str(&learner_memories.join(" | "));
@@ -3497,13 +3603,13 @@ mod tests {
 
 	#[test]
 	fn slow_analysis_prompt_branches_by_locale_while_keeping_english_rewrites() {
-		let zh_tw_us = slow_analysis_system_prompt(UiLocale::ZhTw, TargetAccent::GeneralAmerican);
-		let zh_cn_us = slow_analysis_system_prompt(UiLocale::ZhCn, TargetAccent::GeneralAmerican);
-		let en_us = slow_analysis_system_prompt(UiLocale::En, TargetAccent::GeneralAmerican);
+		let zh_tw_us = slow_analysis_system_prompt(UiLocale::ZhTw, TargetAccent::GeneralAmerican, false);
+		let zh_cn_us = slow_analysis_system_prompt(UiLocale::ZhCn, TargetAccent::GeneralAmerican, false);
+		let en_us = slow_analysis_system_prompt(UiLocale::En, TargetAccent::GeneralAmerican, false);
 
-		let zh_tw_uk = slow_analysis_system_prompt(UiLocale::ZhTw, TargetAccent::BritishRp);
-		let zh_cn_uk = slow_analysis_system_prompt(UiLocale::ZhCn, TargetAccent::BritishRp);
-		let en_uk = slow_analysis_system_prompt(UiLocale::En, TargetAccent::BritishRp);
+		let zh_tw_uk = slow_analysis_system_prompt(UiLocale::ZhTw, TargetAccent::BritishRp, false);
+		let zh_cn_uk = slow_analysis_system_prompt(UiLocale::ZhCn, TargetAccent::BritishRp, false);
+		let en_uk = slow_analysis_system_prompt(UiLocale::En, TargetAccent::BritishRp, false);
 
 		assert!(zh_tw_us.contains("繁體中文"));
 		assert!(zh_cn_us.contains("简体中文"));
@@ -3528,7 +3634,14 @@ mod tests {
 			assert!(prompt.contains("\"native_casual\": ENGLISH ONLY"));
 			assert!(prompt.contains("\"native_workplace\": ENGLISH ONLY"));
 			assert!(prompt.contains("\"collocations_to_save\": ENGLISH ONLY"));
+			assert!(!prompt.contains("TECHNICAL INTERVIEW CONTEXT"));
 		}
+
+		let tech_prompt =
+			slow_analysis_system_prompt(UiLocale::ZhTw, TargetAccent::GeneralAmerican, true);
+		assert!(tech_prompt.contains("TECHNICAL INTERVIEW CONTEXT"));
+		assert!(tech_prompt.contains("Big-O"));
+		assert!(tech_prompt.contains("FAANG-level technical interview English"));
 	}
 
 	#[test]
@@ -3536,14 +3649,84 @@ mod tests {
 		let profile = LearnerProfile::default();
 		let phrases = vec!["strike a balance".to_string(), "push back politely".to_string()];
 
-		let mid = build_fast_tutor_system_prompt(&profile, &[], &phrases, &[], None, 2, 5);
+		let mid = build_fast_tutor_system_prompt(&FastTutorPromptContext {
+			profile: &profile,
+			due_cues: &[],
+			mission_phrases: &phrases,
+			learner_memories: &[],
+			acoustic_cue: None,
+			completed_user_turns: 2,
+			target_turns: 5,
+			scenario_directive: Some("You are Sofia, a sharp PM pushing for Friday scope."),
+			is_technical_interview: false,
+		});
 		assert!(mid.contains("strike a balance; push back politely"));
 		assert!(mid.contains("concrete follow-up question"));
+		assert!(mid.contains("PERSONA & SCENE RULES:"));
+		assert!(mid.contains("You are Sofia, a sharp PM pushing for Friday scope."));
 		assert!(!mid.contains("final wrap-up turn"));
 
-		let final_turn = build_fast_tutor_system_prompt(&profile, &[], &phrases, &[], None, 5, 5);
+		let final_turn = build_fast_tutor_system_prompt(&FastTutorPromptContext {
+			profile: &profile,
+			due_cues: &[],
+			mission_phrases: &phrases,
+			learner_memories: &[],
+			acoustic_cue: None,
+			completed_user_turns: 5,
+			target_turns: 5,
+			scenario_directive: None,
+			is_technical_interview: false,
+		});
 		assert!(final_turn.contains("final wrap-up turn (5/5)"));
 		assert!(final_turn.contains("without launching a new topic"));
+		assert!(!final_turn.contains("PERSONA & SCENE RULES:"));
+	}
+
+	#[test]
+	fn fast_tutor_prompt_switches_to_technical_interviewer_mode_with_stage_pacing() {
+		let profile = LearnerProfile {
+			scenario: "[leetcode:146|bar_raiser] LeetCode #146 LRU Cache".into(),
+			..Default::default()
+		};
+		let directive = "Problem: #146 LRU Cache. Probe hash map + doubly linked list invariants.";
+
+		let make_ctx = |completed_user_turns| FastTutorPromptContext {
+			profile: &profile,
+			due_cues: &[],
+			mission_phrases: &[],
+			learner_memories: &[],
+			acoustic_cue: None,
+			completed_user_turns,
+			target_turns: 5,
+			scenario_directive: Some(directive),
+			is_technical_interview: true,
+		};
+
+		let early_zero = build_fast_tutor_system_prompt(&make_ctx(0));
+		let early_one = build_fast_tutor_system_prompt(&make_ctx(1));
+		for early in [&early_zero, &early_one] {
+			assert!(early.contains("senior/staff technical interviewer"));
+			assert!(!early.contains("Sound like a real friend"));
+			assert!(early.contains("Clarifying Constraints"));
+			assert!(early.contains("brute-force or optimal approach"));
+			assert!(early.contains("O of n log n"));
+			assert!(early.contains("IMPLICIT RECAST"));
+			assert!(early.contains("INTERVIEW BRIEF & RUBRIC:"));
+			assert!(early.contains(directive));
+		}
+
+		let mid = build_fast_tutor_system_prompt(&make_ctx(2));
+		assert!(mid.contains("Approach & Complexity"));
+		assert!(mid.contains("Big-O time and space trade-off"));
+
+		let late = build_fast_tutor_system_prompt(&make_ctx(4));
+		assert!(late.contains("Dry Run & Follow-up"));
+		assert!(late.contains("dry run on a tricky edge case"));
+
+		let final_turn = build_fast_tutor_system_prompt(&make_ctx(5));
+		assert!(final_turn.contains("final wrap-up turn (5/5) of the technical interview"));
+		assert!(final_turn.contains("one concrete strength"));
+		assert!(final_turn.contains("without starting a new problem"));
 	}
 
 	#[test]
@@ -3680,15 +3863,18 @@ mod tests {
 		);
 		assert!(fluent_cue.is_none(), "fluent turn should not trigger hesitation cue");
 
-		let prompt = build_fast_tutor_system_prompt(
-			&LearnerProfile::default(),
-			&[],
-			&[],
-			&["Works as a software engineer".into()],
-			slow_cue.as_deref(),
-			1,
-			5,
-		);
+		let memories = ["Works as a software engineer".to_string()];
+		let prompt = build_fast_tutor_system_prompt(&FastTutorPromptContext {
+			profile: &LearnerProfile::default(),
+			due_cues: &[],
+			mission_phrases: &[],
+			learner_memories: &memories,
+			acoustic_cue: slow_cue.as_deref(),
+			completed_user_turns: 1,
+			target_turns: 5,
+			scenario_directive: None,
+			is_technical_interview: false,
+		});
 		assert!(prompt.contains("IMPLICIT RECAST"));
 		assert!(prompt.contains("Works as a software engineer"));
 		assert!(prompt.contains("TURN PACING CUE"));
