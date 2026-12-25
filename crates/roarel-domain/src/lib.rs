@@ -1,6 +1,7 @@
 pub mod articulation;
 pub mod audio_slicing;
 pub mod config;
+pub mod course;
 pub mod curveballs;
 pub mod diff;
 pub mod drills;

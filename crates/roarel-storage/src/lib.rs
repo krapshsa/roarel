@@ -1,3 +1,5 @@
+use roarel_domain::config::TargetAccent;
+use roarel_domain::course::CourseDrillProgress;
 use roarel_domain::models::{
 	AnalysisStatus, CoachDiagnosis, FsrsState, LearnerMemoryItem, LearnerProfile, MaterialCard,
 	MaterialId, MaterialSourceType, Millis, ReviewItem, ReviewItemId, ReviewItemKind, SessionId,
@@ -157,6 +159,17 @@ impl CoachStore {
 				updated_at_ms INTEGER NOT NULL
 			);
 			CREATE INDEX IF NOT EXISTS idx_learner_memory_updated ON learner_memory(updated_at_ms DESC);
+
+			CREATE TABLE IF NOT EXISTS course_progress (
+				drill_id TEXT PRIMARY KEY,
+				accent TEXT NOT NULL,
+				unit_id TEXT NOT NULL,
+				best_score REAL NOT NULL,
+				attempts INTEGER NOT NULL,
+				passed INTEGER NOT NULL,
+				last_practiced_at_ms INTEGER NOT NULL
+			);
+			CREATE INDEX IF NOT EXISTS idx_course_progress_accent ON course_progress(accent, unit_id);
 			",
 		)?;
 
@@ -808,6 +821,121 @@ impl CoachStore {
 		}
 		Ok(out)
 	}
+
+	pub fn upsert_course_drill_progress(
+		&self,
+		drill_id: &str,
+		accent: TargetAccent,
+		unit_id: &str,
+		score: f32,
+		passed: bool,
+		now_ms: i64,
+	) -> Result<CourseDrillProgress, StorageError> {
+		let progress = self.conn.query_row(
+			"INSERT INTO course_progress (
+				drill_id, accent, unit_id, best_score, attempts, passed, last_practiced_at_ms
+			 )
+			 VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)
+			 ON CONFLICT(drill_id) DO UPDATE SET
+				accent = excluded.accent,
+				unit_id = excluded.unit_id,
+				best_score = MAX(course_progress.best_score, excluded.best_score),
+				attempts = course_progress.attempts + 1,
+				passed = CASE WHEN course_progress.passed != 0 OR excluded.passed != 0 THEN 1 ELSE 0 END,
+				last_practiced_at_ms = excluded.last_practiced_at_ms
+			 RETURNING drill_id, accent, unit_id, best_score, attempts, passed, last_practiced_at_ms",
+			params![
+				drill_id,
+				accent_to_str(accent),
+				unit_id,
+				f64::from(score),
+				i64::from(passed),
+				now_ms
+			],
+			extract_course_progress_row,
+		)?;
+		Ok(progress)
+	}
+
+	pub fn list_course_progress(&self) -> Result<Vec<CourseDrillProgress>, StorageError> {
+		let mut stmt = self.conn.prepare(
+			"SELECT drill_id, accent, unit_id, best_score, attempts, passed, last_practiced_at_ms
+			 FROM course_progress
+			 ORDER BY drill_id ASC",
+		)?;
+		let rows = stmt.query_map([], extract_course_progress_row)?;
+		let mut out = Vec::new();
+		for row in rows {
+			out.push(row?);
+		}
+		Ok(out)
+	}
+
+	pub fn list_course_progress_for_accent(
+		&self,
+		accent: TargetAccent,
+	) -> Result<Vec<CourseDrillProgress>, StorageError> {
+		let mut stmt = self.conn.prepare(
+			"SELECT drill_id, accent, unit_id, best_score, attempts, passed, last_practiced_at_ms
+			 FROM course_progress
+			 WHERE accent = ?1
+			 ORDER BY drill_id ASC",
+		)?;
+		let rows = stmt.query_map(params![accent_to_str(accent)], extract_course_progress_row)?;
+		let mut out = Vec::new();
+		for row in rows {
+			out.push(row?);
+		}
+		Ok(out)
+	}
+
+	pub fn reset_course_progress_for_accent(
+		&self,
+		accent: TargetAccent,
+	) -> Result<usize, StorageError> {
+		let affected = self.conn.execute(
+			"DELETE FROM course_progress WHERE accent = ?1",
+			params![accent_to_str(accent)],
+		)?;
+		Ok(affected)
+	}
+}
+
+fn accent_to_str(accent: TargetAccent) -> &'static str {
+	match accent {
+		TargetAccent::GeneralAmerican => "general_american",
+		TargetAccent::BritishRp => "british_rp",
+	}
+}
+
+fn accent_from_str(value: &str) -> Result<TargetAccent, rusqlite::Error> {
+	match value {
+		"general_american" => Ok(TargetAccent::GeneralAmerican),
+		"british_rp" => Ok(TargetAccent::BritishRp),
+		other => Err(rusqlite::Error::FromSqlConversionFailure(
+			1,
+			rusqlite::types::Type::Text,
+			Box::new(std::io::Error::new(
+				std::io::ErrorKind::InvalidData,
+				format!("unknown target accent: {other}"),
+			)),
+		)),
+	}
+}
+
+fn extract_course_progress_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CourseDrillProgress> {
+	let accent_raw: String = r.get(1)?;
+	let best_score: f64 = r.get(3)?;
+	let passed: i64 = r.get(5)?;
+	Ok(CourseDrillProgress {
+		drill_id: r.get(0)?,
+		accent: accent_from_str(&accent_raw)?,
+		unit_id: r.get(2)?,
+		best_score: best_score as f32,
+		attempts: r.get(4)?,
+		passed: passed != 0,
+		last_practiced_at_ms: r.get(6)?,
+	})
 }
 
 struct RawReviewItemRow {
@@ -875,7 +1003,7 @@ mod tests {
 	use roarel_domain::models::{AnalysisStatus, CoachDiagnosis, LearnerProfile};
 
 	#[test]
-	fn opens_file_db_in_wal_mode_with_all_eight_tables() {
+	fn opens_file_db_in_wal_mode_with_all_nine_tables() {
 		let temp = std::env::temp_dir().join(format!("coach_test_{}.db", uuid::Uuid::now_v7()));
 		let store = CoachStore::open(&temp).expect("open temp db");
 		assert_eq!(store.journal_mode().unwrap().to_lowercase(), "wal");
@@ -883,6 +1011,7 @@ mod tests {
 		let tables = store.table_names().unwrap();
 		for required in [
 			"app_settings",
+			"course_progress",
 			"learner_memory",
 			"materials",
 			"retry_drills",
@@ -1509,5 +1638,162 @@ mod tests {
 		assert_eq!(non_empty[0].turn_count, 1);
 		assert_eq!(non_empty[0].user_turn_count, 1);
 		assert_eq!(non_empty[0].first_turn_preview, "Real conversation turn");
+	}
+
+	#[test]
+	fn upsert_course_drill_progress_accumulates_attempts_best_score_and_passed() {
+		let store = CoachStore::open_in_memory().unwrap();
+
+		let first = store
+			.upsert_course_drill_progress(
+				"us_u0_d1",
+				TargetAccent::GeneralAmerican,
+				"us_u0",
+				0.64,
+				false,
+				1_000,
+			)
+			.unwrap();
+		assert_eq!(first.drill_id, "us_u0_d1");
+		assert_eq!(first.accent, TargetAccent::GeneralAmerican);
+		assert_eq!(first.unit_id, "us_u0");
+		assert!((first.best_score - 0.64).abs() < 1e-6);
+		assert_eq!(first.attempts, 1);
+		assert!(!first.passed);
+		assert_eq!(first.last_practiced_at_ms, 1_000);
+
+		let second = store
+			.upsert_course_drill_progress(
+				"us_u0_d1",
+				TargetAccent::GeneralAmerican,
+				"us_u0",
+				0.86,
+				true,
+				2_000,
+			)
+			.unwrap();
+		assert!((second.best_score - 0.86).abs() < 1e-6);
+		assert_eq!(second.attempts, 2);
+		assert!(second.passed);
+		assert_eq!(second.last_practiced_at_ms, 2_000);
+
+		let third = store
+			.upsert_course_drill_progress(
+				"us_u0_d1",
+				TargetAccent::GeneralAmerican,
+				"us_u0",
+				0.55,
+				false,
+				3_000,
+			)
+			.unwrap();
+		assert!((third.best_score - 0.86).abs() < 1e-6);
+		assert_eq!(third.attempts, 3);
+		assert!(third.passed);
+		assert_eq!(third.last_practiced_at_ms, 3_000);
+
+		let listed = store.list_course_progress().unwrap();
+		assert_eq!(listed, vec![third]);
+	}
+
+	#[test]
+	fn course_progress_listing_and_reset_isolate_accents() {
+		let store = CoachStore::open_in_memory().unwrap();
+
+		store
+			.upsert_course_drill_progress(
+				"us_u1_d2",
+				TargetAccent::GeneralAmerican,
+				"us_u1",
+				0.81,
+				true,
+				1_000,
+			)
+			.unwrap();
+		store
+			.upsert_course_drill_progress(
+				"uk_u0_d2",
+				TargetAccent::BritishRp,
+				"uk_u0",
+				0.74,
+				true,
+				1_100,
+			)
+			.unwrap();
+		store
+			.upsert_course_drill_progress(
+				"us_u0_d1",
+				TargetAccent::GeneralAmerican,
+				"us_u0",
+				0.68,
+				false,
+				1_200,
+			)
+			.unwrap();
+		store
+			.upsert_course_drill_progress(
+				"uk_u0_d1",
+				TargetAccent::BritishRp,
+				"uk_u0",
+				0.90,
+				true,
+				1_300,
+			)
+			.unwrap();
+
+		let all_ids: Vec<String> = store
+			.list_course_progress()
+			.unwrap()
+			.into_iter()
+			.map(|p| p.drill_id)
+			.collect();
+		assert_eq!(all_ids, vec!["uk_u0_d1", "uk_u0_d2", "us_u0_d1", "us_u1_d2"]);
+
+		let us_ids: Vec<String> = store
+			.list_course_progress_for_accent(TargetAccent::GeneralAmerican)
+			.unwrap()
+			.into_iter()
+			.map(|p| p.drill_id)
+			.collect();
+		assert_eq!(us_ids, vec!["us_u0_d1", "us_u1_d2"]);
+
+		let uk_ids: Vec<String> = store
+			.list_course_progress_for_accent(TargetAccent::BritishRp)
+			.unwrap()
+			.into_iter()
+			.map(|p| p.drill_id)
+			.collect();
+		assert_eq!(uk_ids, vec!["uk_u0_d1", "uk_u0_d2"]);
+
+		let deleted_us = store
+			.reset_course_progress_for_accent(TargetAccent::GeneralAmerican)
+			.unwrap();
+		assert_eq!(deleted_us, 2);
+		assert!(store
+			.list_course_progress_for_accent(TargetAccent::GeneralAmerican)
+			.unwrap()
+			.is_empty());
+		assert_eq!(
+			store
+				.reset_course_progress_for_accent(TargetAccent::GeneralAmerican)
+				.unwrap(),
+			0
+		);
+
+		let remaining_uk: Vec<String> = store
+			.list_course_progress_for_accent(TargetAccent::BritishRp)
+			.unwrap()
+			.into_iter()
+			.map(|p| p.drill_id)
+			.collect();
+		assert_eq!(remaining_uk, vec!["uk_u0_d1", "uk_u0_d2"]);
+
+		let remaining_all: Vec<String> = store
+			.list_course_progress()
+			.unwrap()
+			.into_iter()
+			.map(|p| p.drill_id)
+			.collect();
+		assert_eq!(remaining_all, vec!["uk_u0_d1", "uk_u0_d2"]);
 	}
 }
