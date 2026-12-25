@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-/// Offline Forced Alignment + CTC Acoustic GOP scorer using Meta MMS-300M INT8 ONNX + CMUdict.
+/// Offline Forced Alignment + CTC Acoustic GOP scorer using Meta MMS-300M INT8 ONNX + CMUdict / Britfone.
 pub struct MmsPronunciationScorer {
 	session: Arc<Mutex<Session>>,
 	vocab: Arc<HashMap<char, usize>>,
@@ -217,7 +217,7 @@ impl PronunciationProvider for MmsPronunciationScorer {
 					}
 				}
 
-				let arpabet = lexicon.lookup_arpabet(w);
+				let arpabet = lexicon.lookup_arpabet_for_accent(w, accent);
 				let (start_ms, end_ms, word_score, phonemes) = if !char_spans.is_empty() {
 					let min_f = char_spans
 						.iter()

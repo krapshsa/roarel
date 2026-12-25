@@ -238,6 +238,17 @@ const PRONUNCIATION_FILES: &[DirectFileSpec] = &[
 		},
 	},
 	DirectFileSpec {
+		label: "Britfone British RP Dictionary",
+		rel_path: "models/pronunciation/britfone.main.3.0.1.csv",
+		estimated_bytes: 580_000,
+		source: AssetSourceSpec::GitHubRaw {
+			owner: "JoseLlarena",
+			repo: "Britfone",
+			branch: "master",
+			path: "britfone.main.3.0.1.csv",
+		},
+	},
+	DirectFileSpec {
 		label: "MMS-300M Forced Aligner INT8 ONNX",
 		rel_path: "models/pronunciation/mms-300m-fa-int8.onnx",
 		estimated_bytes: 356_000_000,
@@ -426,8 +437,8 @@ pub const ASSET_CATALOG: &[AssetGroupSpec] = &[
 	},
 	AssetGroupSpec {
 		id: GROUP_MODEL_PRONUNCIATION,
-		display_name: "MMS-300M Pronunciation & CMUdict",
-		description: "Word/phoneme forced alignment & GOP scoring (~360 MB)",
+		display_name: "MMS-300M Pronunciation & Dictionaries",
+		description: "Word/phoneme forced alignment & GOP scoring with CMUdict + Britfone (~360 MB)",
 		tier: AssetTier::CoreModel,
 		payload: AssetPayloadSpec::Files(PRONUNCIATION_FILES),
 	},

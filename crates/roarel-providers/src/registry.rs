@@ -315,7 +315,7 @@ pub fn inspect_installed_runtime(cfg: &ResolvedConfig) -> InstalledRuntimeInfo {
 	}
 
 	if profile.aligner_backend != "stub" {
-		models.push(build_model(
+		let mut pron = build_model(
 			"Pronunciation & GOP",
 			&[
 				profile.aligner_model_path.as_deref(),
@@ -324,7 +324,19 @@ pub fn inspect_installed_runtime(cfg: &ResolvedConfig) -> InstalledRuntimeInfo {
 			],
 			"Meta MMS-300M FA INT8 + CMUdict".into(),
 			"ONNX CPU".into(),
-		));
+		);
+		if let Some(rel) = profile
+			.britfone_path
+			.as_deref()
+			.filter(|s| !s.trim().is_empty())
+		{
+			let (ok, sz) = path_size_bytes(&cfg.resolve_rel(rel));
+			if ok {
+				pron.size_bytes += sz;
+				pron.name = "Meta MMS-300M FA INT8 + CMUdict + Britfone".into();
+			}
+		}
+		models.push(pron);
 	}
 
 	if profile.pitch_backend != "stub" {
@@ -559,16 +571,33 @@ impl ProviderBundle {
 			None
 		};
 
-		let lexicon = if let Some(rel) = &profile.cmudict_path {
+		let mut lexicon = if let Some(rel) = &profile.cmudict_path {
 			let p = cfg.resolve_rel(rel);
 			if p.exists() {
-				Arc::new(EnglishLexicon::load_cmudict(&p)?)
+				EnglishLexicon::load_cmudict(&p)?
 			} else {
-				Arc::new(EnglishLexicon::default())
+				EnglishLexicon::default()
 			}
 		} else {
-			Arc::new(EnglishLexicon::default())
+			EnglishLexicon::default()
 		};
+		if let Some(rel) = profile
+			.britfone_path
+			.as_deref()
+			.filter(|s| !s.trim().is_empty())
+		{
+			let p = cfg.resolve_rel(rel);
+			if p.exists()
+				&& let Err(err) = lexicon.load_britfone(&p)
+			{
+				warn!(
+					path = %p.display(),
+					error = %err,
+					"failed to load Britfone British RP lexicon; falling back to CMUdict"
+				);
+			}
+		}
+		let lexicon = Arc::new(lexicon);
 
 		let asr: Arc<dyn AsrProvider> = match profile.asr_backend.as_str() {
 			"mock" => Arc::new(MockAsr),

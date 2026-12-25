@@ -5,6 +5,7 @@ use std::path::Path;
 #[derive(Debug, Clone, Default)]
 pub struct EnglishLexicon {
 	entries: HashMap<String, Vec<String>>,
+	uk_entries: HashMap<String, Vec<String>>,
 }
 
 impl EnglishLexicon {
@@ -33,14 +34,59 @@ impl EnglishLexicon {
 				entries.insert(raw_word.to_ascii_lowercase(), phones);
 			}
 		}
-		Self { entries }
+		Self {
+			entries,
+			uk_entries: HashMap::new(),
+		}
+	}
+
+	pub fn load_britfone(&mut self, path: &Path) -> Result<usize, std::io::Error> {
+		let content = std::fs::read_to_string(path)?;
+		let before = self.uk_entries.len();
+		self.parse_britfone_into(&content);
+		Ok(self.uk_entries.len().saturating_sub(before))
+	}
+
+	pub fn parse_britfone_into(&mut self, content: &str) {
+		self.uk_entries.reserve(16_500);
+		for line in content.lines() {
+			let line = line.trim().trim_start_matches('\u{feff}');
+			if line.is_empty() {
+				continue;
+			}
+			let Some((raw_word, raw_ipa)) = line.split_once(',') else {
+				continue;
+			};
+			let word_cleaned = strip_html_tags(raw_word.trim());
+			let word_trimmed = word_cleaned.trim();
+			if word_trimmed.is_empty() || word_trimmed.contains('_') {
+				continue;
+			}
+			let (base_word, is_variant) = match word_trimmed.split_once('(') {
+				Some((head, _)) => (head.trim(), true),
+				None => (word_trimmed, false),
+			};
+			let key = base_word.to_ascii_lowercase();
+			if key.is_empty() || (is_variant && self.uk_entries.contains_key(&key)) {
+				continue;
+			}
+			let ipa_cleaned = strip_html_tags(raw_ipa.trim());
+			let phones = convert_britfone_ipa_to_arpabet(&ipa_cleaned);
+			if !phones.is_empty() {
+				self.uk_entries.insert(key, phones);
+			}
+		}
 	}
 
 	pub fn lookup_arpabet(&self, word: &str) -> Vec<String> {
+		self.lookup_arpabet_for_accent(word, TargetAccent::GeneralAmerican)
+	}
+
+	pub fn lookup_arpabet_for_accent(&self, word: &str, accent: TargetAccent) -> Vec<String> {
 		if word.contains('-') {
 			let mut combined = Vec::new();
 			for part in word.split('-').filter(|p| !p.is_empty()) {
-				combined.extend(self.lookup_arpabet(part));
+				combined.extend(self.lookup_arpabet_for_accent(part, accent));
 			}
 			if !combined.is_empty() {
 				return combined;
@@ -54,6 +100,16 @@ impl EnglishLexicon {
 		if cleaned.is_empty() {
 			return Vec::new();
 		}
+		if accent == TargetAccent::BritishRp {
+			if let Some(phones) = self.uk_entries.get(&cleaned) {
+				return phones.clone();
+			}
+			if let Some(stem) = cleaned.strip_suffix("'s")
+				&& let Some(phones) = self.uk_entries.get(stem).cloned()
+			{
+				return append_possessive_s(phones);
+			}
+		}
 		if let Some(phones) = self.entries.get(&cleaned) {
 			return phones.clone();
 		}
@@ -61,14 +117,9 @@ impl EnglishLexicon {
 			return phones.iter().map(|s| (*s).to_string()).collect();
 		}
 		if let Some(stem) = cleaned.strip_suffix("'s")
-			&& let Some(mut phones) = self.entries.get(stem).cloned()
+			&& let Some(phones) = self.entries.get(stem).cloned()
 		{
-			let voiceless = phones
-				.last()
-				.map(|p| matches!(p.as_str(), "P" | "T" | "K" | "F" | "TH"))
-				.unwrap_or(false);
-			phones.push(if voiceless { "S".into() } else { "Z".into() });
-			return phones;
+			return append_possessive_s(phones);
 		}
 		fallback_english_arpabet(&cleaned)
 	}
@@ -77,9 +128,162 @@ impl EnglishLexicon {
 		self.entries.len()
 	}
 
-	pub fn is_empty(&self) -> bool {
-		self.entries.is_empty()
+	pub fn uk_len(&self) -> usize {
+		self.uk_entries.len()
 	}
+
+	pub fn is_empty(&self) -> bool {
+		self.entries.is_empty() && self.uk_entries.is_empty()
+	}
+}
+
+fn append_possessive_s(mut phones: Vec<String>) -> Vec<String> {
+	let voiceless = phones
+		.last()
+		.map(|p| matches!(p.as_str(), "P" | "T" | "K" | "F" | "TH"))
+		.unwrap_or(false);
+	phones.push(if voiceless { "S".into() } else { "Z".into() });
+	phones
+}
+
+fn strip_html_tags(input: &str) -> std::borrow::Cow<'_, str> {
+	if !input.contains('<') {
+		return std::borrow::Cow::Borrowed(input);
+	}
+	let mut out = String::with_capacity(input.len());
+	let mut in_tag = false;
+	for ch in input.chars() {
+		match ch {
+			'<' => in_tag = true,
+			'>' => in_tag = false,
+			_ if !in_tag => out.push(ch),
+			_ => {}
+		}
+	}
+	std::borrow::Cow::Owned(out)
+}
+
+fn convert_britfone_ipa_to_arpabet(ipa: &str) -> Vec<String> {
+	let mut out = Vec::new();
+	let mut pending_stress: Option<char> = None;
+
+	for raw_tok in ipa.split_whitespace() {
+		let mut tok = raw_tok.trim_matches('.');
+		let mut tok_stress: Option<char> = None;
+		loop {
+			if let Some(rest) = tok.strip_prefix('ˈ') {
+				tok_stress = Some('1');
+				tok = rest;
+			} else if let Some(rest) = tok.strip_prefix('ˌ') {
+				tok_stress = Some('2');
+				tok = rest;
+			} else {
+				break;
+			}
+		}
+		if tok.is_empty() {
+			if tok_stress.is_some() {
+				pending_stress = tok_stress;
+			}
+			continue;
+		}
+		let clean_tok = if tok.contains('\u{0361}') || tok.contains('\u{035c}') {
+			std::borrow::Cow::Owned(tok.replace(['\u{0361}', '\u{035c}'], ""))
+		} else {
+			std::borrow::Cow::Borrowed(tok)
+		};
+
+		let consonant = match clean_tok.as_ref() {
+			"p" => Some("P"),
+			"b" => Some("B"),
+			"t" => Some("T"),
+			"d" => Some("D"),
+			"k" | "x" => Some("K"),
+			"ɡ" | "g" => Some("G"),
+			"tʃ" | "ʧ" => Some("CH"),
+			"dʒ" | "ʤ" => Some("JH"),
+			"f" => Some("F"),
+			"v" => Some("V"),
+			"θ" => Some("TH"),
+			"ð" => Some("DH"),
+			"s" => Some("S"),
+			"z" => Some("Z"),
+			"ʃ" => Some("SH"),
+			"ʒ" => Some("ZH"),
+			"h" => Some("HH"),
+			"m" => Some("M"),
+			"n" => Some("N"),
+			"ŋ" => Some("NG"),
+			"l" | "ɫ" => Some("L"),
+			"ɹ" | "r" => Some("R"),
+			"j" => Some("Y"),
+			"w" => Some("W"),
+			_ => None,
+		};
+		if let Some(c) = consonant {
+			if tok_stress.is_some() {
+				pending_stress = tok_stress;
+			}
+			out.push(c.to_string());
+			continue;
+		}
+
+		let stress = tok_stress.or_else(|| pending_stress.take()).unwrap_or('0');
+		let stressed_or_1 = if stress == '0' { '1' } else { stress };
+		match clean_tok.as_ref() {
+			"iː" => out.push(format!("IY{stress}")),
+			"ɪ" | "i" => out.push(format!("IH{stress}")),
+			"e" | "ɛ" => out.push(format!("EH{stress}")),
+			"æ" | "a" => out.push(format!("AE{stress}")),
+			"ɑː" | "ɑ" | "ɒ" => out.push(format!("AA{stress}")),
+			"ɔː" | "ɔ" | "oː" | "o" => out.push(format!("AO{stress}")),
+			"ʊ" => out.push(format!("UH{stress}")),
+			"uː" | "u" => out.push(format!("UW{stress}")),
+			"ʌ" => out.push(format!("AH{stressed_or_1}")),
+			"ɜː" | "ɜ" => out.push(format!("ER{stressed_or_1}")),
+			"ə" => out.push("AH0".to_string()),
+			"eɪ" => out.push(format!("EY{stress}")),
+			"aɪ" => out.push(format!("AY{stress}")),
+			"ɔɪ" => out.push(format!("OY{stress}")),
+			"əʊ" | "oʊ" => out.push(format!("OW{stress}")),
+			"aʊ" => out.push(format!("AW{stress}")),
+			"ɪə" => {
+				out.push(format!("IH{stress}"));
+				out.push("AH0".to_string());
+			}
+			"eə" | "ɛə" | "ɛː" => {
+				out.push(format!("EH{stress}"));
+				out.push("AH0".to_string());
+			}
+			"ʊə" => {
+				out.push(format!("UH{stress}"));
+				out.push("AH0".to_string());
+			}
+			"aɪə" => {
+				out.push(format!("AY{stress}"));
+				out.push("AH0".to_string());
+			}
+			"aʊə" => {
+				out.push(format!("AW{stress}"));
+				out.push("AH0".to_string());
+			}
+			"l̩" => {
+				out.push("AH0".to_string());
+				out.push("L".to_string());
+			}
+			"n̩" => {
+				out.push("AH0".to_string());
+				out.push("N".to_string());
+			}
+			"m̩" => {
+				out.push("AH0".to_string());
+				out.push("M".to_string());
+			}
+			_ => {}
+		}
+	}
+
+	out
 }
 
 fn conversational_contraction_arpabet(lower: &str) -> Option<&'static [&'static str]> {
@@ -402,5 +606,84 @@ mod tests {
 			&em_dash[..=cut_dash],
 			"Honestly skipping the morning commute saves energy—"
 		);
+	}
+
+	#[test]
+	fn parses_britfone_rp_and_routes_accent_with_cmudict_fallback() {
+		let mut dict = EnglishLexicon::parse_cmudict(
+			"bath B AE1 TH\ncar K AA1 R\nwater W AO1 T ER0\nschedule S K EH1 JH UW0 L\nadvertisement AE2 D V ER0 T AY1 Z M AH0 N T\nnear N IH1 R\nonlyus OW1 N L IY0 AH1 S\n",
+		);
+		dict.parse_britfone_into(
+			"\u{feff}BATH,b ˈɑː θ\n\
+			CAR,k ˈɑː\n\
+			WATER,w ˈɔː t ə\n\
+			RAINBOW,ɹ ˈeɪ n b ˌəʊ\n\
+			SCHEDULE,ʃ ˈe dʒ uː l\n\
+			ADVERTISEMENT,ə d v ˈɜː t ɪ s m ə n t\n\
+			RALEIGH(1),ɹ ˈɑː l i\n\
+			RALEIGH(2),ɹ ˈɔː l i\n\
+			NEAR,n ˈɪə\n\
+			A_LOT,ə l ˈɒ t\n\
+			<i>CUP</i>,k ˈʌ p\n",
+		);
+
+		assert_eq!(dict.uk_len(), 9);
+		assert_eq!(
+			dict.lookup_arpabet_for_accent("bath", TargetAccent::BritishRp),
+			vec!["B", "AA1", "TH"]
+		);
+		assert_eq!(
+			dict.lookup_arpabet_for_accent("bath", TargetAccent::GeneralAmerican),
+			vec!["B", "AE1", "TH"]
+		);
+		assert_eq!(
+			dict.lookup_arpabet_for_accent("car", TargetAccent::BritishRp),
+			vec!["K", "AA1"]
+		);
+		assert_eq!(
+			dict.lookup_arpabet_for_accent("car", TargetAccent::GeneralAmerican),
+			vec!["K", "AA1", "R"]
+		);
+		assert_eq!(
+			dict.lookup_arpabet_for_accent("water", TargetAccent::BritishRp),
+			vec!["W", "AO1", "T", "AH0"]
+		);
+		assert_eq!(
+			dict.lookup_arpabet_for_accent("rainbow", TargetAccent::BritishRp),
+			vec!["R", "EY1", "N", "B", "OW2"]
+		);
+		assert_eq!(
+			dict.lookup_arpabet_for_accent("schedule", TargetAccent::BritishRp),
+			vec!["SH", "EH1", "JH", "UW0", "L"]
+		);
+		assert_eq!(
+			dict.lookup_arpabet_for_accent("advertisement", TargetAccent::BritishRp),
+			vec!["AH0", "D", "V", "ER1", "T", "IH0", "S", "M", "AH0", "N", "T"]
+		);
+		assert_eq!(
+			dict.lookup_arpabet_for_accent("raleigh", TargetAccent::BritishRp),
+			vec!["R", "AA1", "L", "IH0"]
+		);
+		assert_eq!(
+			dict.lookup_arpabet_for_accent("near", TargetAccent::BritishRp),
+			vec!["N", "IH1", "AH0"]
+		);
+		assert_eq!(
+			dict.lookup_arpabet_for_accent("cup", TargetAccent::BritishRp),
+			vec!["K", "AH1", "P"]
+		);
+		assert_eq!(
+			dict.lookup_arpabet_for_accent("car's", TargetAccent::BritishRp),
+			vec!["K", "AA1", "Z"]
+		);
+		assert_eq!(
+			dict.lookup_arpabet_for_accent("bath-water", TargetAccent::BritishRp),
+			vec!["B", "AA1", "TH", "W", "AO1", "T", "AH0"]
+		);
+		assert_eq!(
+			dict.lookup_arpabet_for_accent("onlyus", TargetAccent::BritishRp),
+			vec!["OW1", "N", "L", "IY0", "AH1", "S"]
+		);
+		assert_eq!(dict.lookup_arpabet("car"), vec!["K", "AA1", "R"]);
 	}
 }

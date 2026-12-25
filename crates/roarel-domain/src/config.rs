@@ -164,6 +164,8 @@ pub struct ProfileConfig {
 	pub gop_model_path: Option<String>,
 	#[serde(default)]
 	pub cmudict_path: Option<String>,
+	#[serde(default)]
+	pub britfone_path: Option<String>,
 	pub pitch_backend: String,
 	#[serde(default)]
 	pub pitch_model_path: Option<String>,
@@ -311,6 +313,11 @@ mod tests {
 			.ends_with(Path::new("runtime").join("bin").join("llama-server.exe")));
 		assert!(resolved.raw.paths.ffprobe_bin.is_empty());
 		assert!(resolved.active_profile().tts_model_path.is_none());
+		assert_eq!(
+			resolved.active_profile().britfone_path.as_deref(),
+			Some("models/pronunciation/britfone.main.3.0.1.csv")
+		);
+		assert!(resolved.raw.profiles["mock_dev"].britfone_path.is_none());
 
 		let legacy_with_ffprobe = include_str!("../../../config.toml")
 			.replace(
@@ -320,6 +327,10 @@ mod tests {
 			.replace(
 				"tts_backend = \"llama_server_tts\"",
 				"tts_backend = \"llama_server_tts\"\ntts_model_path = \"models/tts/kokoro\"",
+			)
+			.replace(
+				"britfone_path = \"models/pronunciation/britfone.main.3.0.1.csv\"",
+				"britfone_path = \"models/lexicon/britfone.main.3.0.1.csv\"",
 			);
 		let parsed_legacy =
 			AppConfig::parse_str(&legacy_with_ffprobe).expect("legacy config with ffprobe_bin and tts_model_path must parse");
@@ -327,6 +338,10 @@ mod tests {
 		assert_eq!(
 			parsed_legacy.profiles["offline_rtx4080"].tts_model_path.as_deref(),
 			Some("models/tts/kokoro")
+		);
+		assert_eq!(
+			parsed_legacy.profiles["offline_rtx4080"].britfone_path.as_deref(),
+			Some("models/lexicon/britfone.main.3.0.1.csv")
 		);
 	}
 

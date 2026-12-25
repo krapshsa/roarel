@@ -196,6 +196,15 @@ $Downloads = @(
 		RemotePath = "cmudict.dict"
 	},
 	@{
+		Name = "Britfone British RP Dictionary"
+		RelPath = "pronunciation\britfone.main.3.0.1.csv"
+		Kind = "GitHubRaw"
+		Owner = "JoseLlarena"
+		Repo = "Britfone"
+		Branch = "master"
+		RemotePath = "britfone.main.3.0.1.csv"
+	},
+	@{
 		Name = "MMS-300M Forced Aligner INT8 ONNX"
 		RelPath = "pronunciation\mms-300m-fa-int8.onnx"
 		Kind = "HuggingFace"
