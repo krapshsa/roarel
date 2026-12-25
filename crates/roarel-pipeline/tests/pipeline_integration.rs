@@ -1,8 +1,12 @@
-use roarel_pipeline::pipeline::{CoachOrchestrator, PipelineEvent};
+use roarel_pipeline::pipeline::{
+	AudioLevelStatus, CoachOrchestrator, MicTestReplayMode, PipelineEvent,
+};
 use roarel_audio::engine::AudioEngine;
+use roarel_audio::level::REPLAY_PEAK_CEILING;
+use roarel_audio::wav::{f32_to_i16_pcm, write_pcm_i16_wav_atomic};
 use roarel_domain::config::{AppConfig, ResolvedConfig, TargetAccent, UiLocale};
 use roarel_domain::fsrs::FsrsRating;
-use roarel_domain::models::{AnalysisStatus, TurnRole};
+use roarel_domain::models::{AnalysisStatus, Millis, SampleRateHz, STANDARD_SAMPLE_RATE_HZ, TurnRole};
 use roarel_domain::turn_fsm::{TurnControlMode, TurnState};
 use roarel_providers::registry::ProviderBundle;
 use roarel_storage::CoachStore;
@@ -1101,6 +1105,236 @@ fn course_drill_capture_scores_persists_replays_and_resets_by_accent() {
 		turns.is_empty(),
 		"course drill must not add any chat turns to storage"
 	);
+
+	drop(orch);
+	let _ = std::fs::remove_dir_all(&root);
+}
+
+fn synth_sine_16k(duration_ms: usize, freq_hz: f32, peak: f32) -> Vec<f32> {
+	let len = (STANDARD_SAMPLE_RATE_HZ as usize * duration_ms) / 1000;
+	(0..len)
+		.map(|i| {
+			let t = i as f32 / STANDARD_SAMPLE_RATE_HZ as f32;
+			(2.0 * std::f32::consts::PI * freq_hz * t).sin() * peak
+		})
+		.collect()
+}
+
+fn drain_until_ref_playback_true(rx: &std::sync::mpsc::Receiver<PipelineEvent>) -> bool {
+	let deadline = Instant::now() + Duration::from_secs(1);
+	while Instant::now() < deadline {
+		if let Ok(PipelineEvent::ReferencePlaybackChanged(true)) =
+			rx.recv_timeout(Duration::from_millis(20))
+		{
+			return true;
+		}
+	}
+	false
+}
+
+#[test]
+fn mic_test_capture_analyzes_quiet_clip_and_replays_raw_vs_normalized() {
+	let (root, _cfg, audio, orch, rx) = spawn_test_orchestrator("coach_mic_test");
+	while rx.try_recv().is_ok() {}
+
+	assert_eq!(orch.audio_device_info().input_device_name, None);
+	assert_eq!(orch.live_input_level().status, AudioLevelStatus::Silent);
+	assert!(
+		orch.replay_mic_test(MicTestReplayMode::Raw).is_none(),
+		"replaying before any clip is captured must return None"
+	);
+
+	orch.on_toggle_talk();
+	assert_eq!(orch.turn_state(), TurnState::Listening);
+	assert!(
+		!orch.start_mic_test_capture(),
+		"mic test capture must refuse to start while a conversation turn is listening"
+	);
+	orch.on_cancel_listening();
+
+	assert!(orch.start_mic_test_capture());
+	let quiet_sine = synth_sine_16k(500, 300.0, 0.01414);
+	audio.push_synthetic_capture_16k(&quiet_sine);
+
+	let live = orch.live_input_level();
+	assert_eq!(live.status, AudioLevelStatus::TooQuiet);
+
+	let summary = orch
+		.stop_mic_test_capture()
+		.expect("500ms mic test capture must produce summary");
+	assert_eq!(summary.duration_ms, 500);
+	assert_eq!(summary.metrics.status, AudioLevelStatus::TooQuiet);
+	assert!(
+		summary.recommended_replay_gain_db > 10.0,
+		"expected >10 dB recommended replay gain for -40 dBFS input, got {:.2} dB",
+		summary.recommended_replay_gain_db
+	);
+
+	while rx.try_recv().is_ok() {}
+	let raw_summary = orch
+		.replay_mic_test(MicTestReplayMode::Raw)
+		.expect("raw replay must return stored clip summary");
+	assert_eq!(raw_summary, summary);
+	assert!(audio.is_playing(), "raw replay must enqueue playback");
+	assert!(
+		drain_until_ref_playback_true(&rx),
+		"raw replay must emit ReferencePlaybackChanged(true)"
+	);
+	assert!(
+		orch.last_replay_normalization().is_none(),
+		"raw replay must play at 1.0x without applying replay normalization"
+	);
+
+	while rx.try_recv().is_ok() {}
+	let norm_summary = orch
+		.replay_mic_test(MicTestReplayMode::Normalized)
+		.expect("normalized replay must return stored clip summary");
+	assert_eq!(norm_summary, summary);
+	assert!(audio.is_playing(), "normalized replay must enqueue playback");
+	assert!(
+		drain_until_ref_playback_true(&rx),
+		"normalized replay must emit ReferencePlaybackChanged(true)"
+	);
+	let applied = orch
+		.last_replay_normalization()
+		.expect("normalized replay must record applied ReplayNormalization");
+	assert!(
+		applied.gain_db > 10.0 && applied.gain_linear > 5.0,
+		"normalized replay must significantly boost quiet speech, got {:.2}x ({:.2} dB)",
+		applied.gain_linear,
+		applied.gain_db
+	);
+	let boosted_peak = applied.input_metrics.linear_peak * applied.gain_linear;
+	assert!(
+		boosted_peak <= REPLAY_PEAK_CEILING + 1e-4,
+		"boosted peak {boosted_peak:.4} must stay within REPLAY_PEAK_CEILING ({REPLAY_PEAK_CEILING})"
+	);
+
+	let unready_root =
+		std::env::temp_dir().join(format!("coach_mic_test_unready_{}", uuid::Uuid::now_v7()));
+	std::fs::create_dir_all(&unready_root).unwrap();
+	let unready_cfg = ResolvedConfig {
+		root_dir: unready_root.clone(),
+		raw: AppConfig::parse_str(include_str!("../../../config.toml")).unwrap(),
+	};
+	let unready_store = CoachStore::open(&unready_cfg.sqlite_db_path()).unwrap();
+	let unready_audio = Arc::new(AudioEngine::new_headless());
+	let (unready_orch, _unready_rx) =
+		CoachOrchestrator::new_async_bootstrap(unready_cfg, Arc::clone(&unready_audio), unready_store)
+			.unwrap();
+	assert!(!unready_orch.is_ready());
+	assert!(
+		unready_orch.start_mic_test_capture(),
+		"mic test must work even before AI models finish loading"
+	);
+	unready_audio.push_synthetic_capture_16k(&quiet_sine);
+	let unready_summary = unready_orch
+		.stop_mic_test_capture()
+		.expect("mic test stop must succeed when models are not ready");
+	assert_eq!(unready_summary.metrics.status, AudioLevelStatus::TooQuiet);
+
+	drop(unready_orch);
+	drop(orch);
+	let _ = std::fs::remove_dir_all(&unready_root);
+	let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn play_turn_audio_slice_normalizes_quiet_wav_on_replay() {
+	let (root, cfg, audio, orch, rx) = spawn_test_orchestrator("coach_replay_norm");
+	while rx.try_recv().is_ok() {}
+
+	let quiet_f32 = synth_sine_16k(800, 280.0, 0.01414);
+	let quiet_i16 = f32_to_i16_pcm(&quiet_f32);
+	let rel = "data/audio/quiet_turn.wav";
+	write_pcm_i16_wav_atomic(
+		&cfg.resolve_rel(rel),
+		&quiet_i16,
+		SampleRateHz(STANDARD_SAMPLE_RATE_HZ),
+	)
+	.unwrap();
+
+	orch.play_turn_audio_slice(rel, None)
+		.expect("full turn replay must succeed");
+	assert!(audio.is_playing(), "full turn replay must enqueue playback");
+	assert!(
+		drain_until_ref_playback_true(&rx),
+		"full turn replay must emit ReferencePlaybackChanged(true)"
+	);
+	let full_norm = orch
+		.last_replay_normalization()
+		.expect("full turn replay must apply replay normalization");
+	assert_eq!(full_norm.input_metrics.status, AudioLevelStatus::TooQuiet);
+	assert!(
+		full_norm.gain_db > 10.0 && full_norm.gain_linear > 5.0,
+		"quiet WAV replay must boost significantly, got {:.2}x ({:.2} dB)",
+		full_norm.gain_linear,
+		full_norm.gain_db
+	);
+	let full_peak = full_norm.input_metrics.linear_peak * full_norm.gain_linear;
+	assert!(
+		full_peak <= REPLAY_PEAK_CEILING + 1e-4,
+		"boosted full turn peak {full_peak:.4} must not clip"
+	);
+
+	while rx.try_recv().is_ok() {}
+	orch.play_turn_audio_slice(rel, Some((Millis(150), Millis(500))))
+		.expect("sliced word replay must succeed");
+	assert!(audio.is_playing(), "sliced word replay must enqueue playback");
+	assert!(drain_until_ref_playback_true(&rx));
+	let slice_norm = orch
+		.last_replay_normalization()
+		.expect("sliced word replay must apply replay normalization");
+	assert!(
+		slice_norm.gain_db > 10.0,
+		"sliced quiet WAV must also boost cleanly, got {:.2} dB",
+		slice_norm.gain_db
+	);
+	let slice_peak = slice_norm.input_metrics.linear_peak * slice_norm.gain_linear;
+	assert!(
+		slice_peak <= REPLAY_PEAK_CEILING + 1e-4,
+		"boosted slice peak {slice_peak:.4} must not clip"
+	);
+
+	drop(orch);
+	let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cancel_mic_test_capture_restores_previous_clip() {
+	let (root, _cfg, audio, orch, rx) = spawn_test_orchestrator("coach_mic_test_cancel");
+	while rx.try_recv().is_ok() {}
+
+	assert!(orch.start_mic_test_capture());
+	audio.push_synthetic_capture_16k(&synth_sine_16k(500, 300.0, 0.1414));
+	let first = orch
+		.stop_mic_test_capture()
+		.expect("first valid clip must be stored");
+	assert_eq!(first.metrics.status, AudioLevelStatus::Good);
+
+	assert!(orch.start_mic_test_capture());
+	audio.push_synthetic_capture_16k(&synth_sine_16k(400, 300.0, 0.92));
+	assert!(
+		orch.replay_mic_test(MicTestReplayMode::Raw).is_none(),
+		"replay must return None while actively recording"
+	);
+	orch.cancel_mic_test_capture();
+
+	let after_cancel = orch
+		.replay_mic_test(MicTestReplayMode::Raw)
+		.expect("canceling second capture must restore prior clip");
+	assert_eq!(after_cancel, first);
+
+	assert!(orch.start_mic_test_capture());
+	audio.push_synthetic_capture_16k(&synth_sine_16k(50, 300.0, 0.5));
+	assert!(
+		orch.stop_mic_test_capture().is_none(),
+		"capture shorter than 150ms must return None"
+	);
+	let after_short = orch
+		.replay_mic_test(MicTestReplayMode::Raw)
+		.expect("too-short capture must also restore prior clip");
+	assert_eq!(after_short, first);
 
 	drop(orch);
 	let _ = std::fs::remove_dir_all(&root);

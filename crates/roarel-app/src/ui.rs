@@ -13,7 +13,8 @@ use crate::update::{self, CheckOutcome, ReleaseInfo, StagedUpdate, UpdateFailure
 use roarel_pipeline::composer::TextInputState;
 use roarel_pipeline::i18n::{self, Strings};
 use roarel_pipeline::pipeline::{
-	CoachOrchestrator, CourseDrillOutcome, PipelineEvent, RetryDrillOutcome, ReviewDrillOutcome,
+	AudioDeviceInfo, AudioLevelStatus, CoachOrchestrator, CourseDrillOutcome, LiveInputLevel,
+	MicTestClipSummary, MicTestReplayMode, PipelineEvent, RetryDrillOutcome, ReviewDrillOutcome,
 	WordDrillOutcome,
 };
 use roarel_pipeline::sidebar::{self, TimeBucket};
@@ -368,6 +369,129 @@ fn toggle_coach_pane(
 	}
 }
 
+const MIC_METER_MIN_DBFS: f32 = -60.0;
+const MIC_METER_MAX_DBFS: f32 = 0.0;
+const MIC_TARGET_DBFS: f32 = -20.0;
+const MIC_PEAK_HOLD_DECAY_DB_PER_SEC: f32 = 14.0;
+const MIC_TEST_RAW_TAG: &str = "mic-test-raw";
+const MIC_TEST_NORM_TAG: &str = "mic-test-norm";
+
+#[derive(Debug, Clone)]
+struct MicTestUiState {
+	is_recording: bool,
+	live_level: LiveInputLevel,
+	peak_hold_dbfs: f32,
+	last_clip: Option<MicTestClipSummary>,
+	device_info: AudioDeviceInfo,
+	too_short_notice: bool,
+}
+
+impl MicTestUiState {
+	fn new(device_info: AudioDeviceInfo, live_level: LiveInputLevel) -> Self {
+		Self {
+			is_recording: false,
+			peak_hold_dbfs: live_level.peak_dbfs,
+			live_level,
+			last_clip: None,
+			device_info,
+			too_short_notice: false,
+		}
+	}
+
+	fn update_live_level(&mut self, live: LiveInputLevel, tick_ms: u32) -> bool {
+		let prev_live = self.live_level;
+		let prev_hold = self.peak_hold_dbfs;
+		let decay = MIC_PEAK_HOLD_DECAY_DB_PER_SEC * (tick_ms as f32 / 1000.0);
+		self.live_level = live;
+		self.peak_hold_dbfs = if live.peak_dbfs >= self.peak_hold_dbfs {
+			live.peak_dbfs
+		} else {
+			(self.peak_hold_dbfs - decay).max(live.peak_dbfs)
+		};
+		(self.live_level.rms_dbfs - prev_live.rms_dbfs).abs() > 0.05
+			|| (self.live_level.peak_dbfs - prev_live.peak_dbfs).abs() > 0.05
+			|| self.live_level.status != prev_live.status
+			|| (self.peak_hold_dbfs - prev_hold).abs() > 0.05
+	}
+}
+
+fn dbfs_to_meter_fraction(dbfs: f32) -> f32 {
+	if !dbfs.is_finite() {
+		return 0.0;
+	}
+	((dbfs - MIC_METER_MIN_DBFS) / (MIC_METER_MAX_DBFS - MIC_METER_MIN_DBFS)).clamp(0.0, 1.0)
+}
+
+fn mic_status_label_and_tone(
+	status: AudioLevelStatus,
+	s: &'static Strings,
+) -> (&'static str, StatusTone) {
+	match status {
+		AudioLevelStatus::Silent => (s.settings_mic_status_silent, StatusTone::Neutral),
+		AudioLevelStatus::TooQuiet => (s.settings_mic_status_quiet, StatusTone::Warn),
+		AudioLevelStatus::Good => (s.settings_mic_status_good, StatusTone::Good),
+		AudioLevelStatus::TooLoud => (s.settings_mic_status_loud, StatusTone::Bad),
+	}
+}
+
+fn mic_status_hint(status: AudioLevelStatus, s: &'static Strings) -> &'static str {
+	match status {
+		AudioLevelStatus::Silent => s.settings_mic_hint_silent,
+		AudioLevelStatus::TooQuiet => s.settings_mic_hint_quiet,
+		AudioLevelStatus::Good => s.settings_mic_hint_good,
+		AudioLevelStatus::TooLoud => s.settings_mic_hint_loud,
+	}
+}
+
+fn format_audio_device_summary(
+	name: Option<&str>,
+	sample_rate_hz: Option<u32>,
+	channels: Option<u16>,
+	fallback: &str,
+) -> String {
+	let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else {
+		return fallback.to_string();
+	};
+	let mut details = Vec::new();
+	if let Some(sr) = sample_rate_hz.filter(|&r| r > 0) {
+		if sr % 1000 == 0 {
+			details.push(format!("{} kHz", sr / 1000));
+		} else {
+			details.push(format!("{:.1} kHz", sr as f32 / 1000.0));
+		}
+	}
+	if let Some(ch) = channels.filter(|&c| c > 0) {
+		details.push(format!("{ch}ch"));
+	}
+	if details.is_empty() {
+		name.to_string()
+	} else {
+		format!("{name} ({})", details.join(" · "))
+	}
+}
+
+fn format_single_dbfs(dbfs: f32) -> String {
+	if !dbfs.is_finite() || dbfs <= -95.0 {
+		"-- dBFS".to_string()
+	} else {
+		format!("{dbfs:.1} dBFS")
+	}
+}
+
+fn format_live_level_readout(rms_dbfs: f32, peak_dbfs: f32) -> String {
+	if (!rms_dbfs.is_finite() || rms_dbfs <= -95.0)
+		&& (!peak_dbfs.is_finite() || peak_dbfs <= -95.0)
+	{
+		"-- dBFS".to_string()
+	} else {
+		format!(
+			"RMS {} · Peak {}",
+			format_single_dbfs(rms_dbfs),
+			format_single_dbfs(peak_dbfs),
+		)
+	}
+}
+
 struct PronunciationGuideState {
 	plan: WordArticulationPlan,
 	source_turn_id: Option<TurnId>,
@@ -480,6 +604,7 @@ pub struct SpeakingCoachView {
 	bootstrap_state: BootstrapUiState,
 	bootstrap_mirror: MirrorPreference,
 	audio_hw_label: SharedString,
+	mic_test: MicTestUiState,
 	app_update: AppUpdateState,
 	update_tx: mpsc::Sender<UpdateEvent>,
 	update_rx: mpsc::Receiver<UpdateEvent>,
@@ -501,6 +626,10 @@ impl SpeakingCoachView {
 		let s = i18n::strings(locale);
 
 		let (turns, cards, due_review_count, materials) = orchestrator.load_initial_snapshot();
+		let mic_test = MicTestUiState::new(
+			orchestrator.audio_device_info(),
+			orchestrator.live_input_level(),
+		);
 		let course = CoursePageState::new(settings.target_accent, orchestrator.list_course_progress());
 		let past_sessions = orchestrator.list_sessions(50);
 		let all_due_review_count = orchestrator.count_all_due_review_items();
@@ -719,6 +848,7 @@ impl SpeakingCoachView {
 			} else {
 				s.audio_hw_headless
 			}),
+			mic_test,
 			app_update,
 			update_tx,
 			update_rx,
@@ -1025,6 +1155,7 @@ impl SpeakingCoachView {
 
 	fn open_course_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
 		self.confirm_delete_session_id = None;
+		self.cancel_mic_test_recording();
 		if self.active_modal.is_some() {
 			self.cancel_active_review_recording();
 			self.cancel_word_drill_recording();
@@ -1053,6 +1184,59 @@ impl SpeakingCoachView {
 		if self.course.recording_state == CourseRecordingState::Listening {
 			self.orchestrator.cancel_course_drill_capture();
 			self.course.recording_state = CourseRecordingState::Idle;
+		}
+	}
+
+	fn is_mic_test_playback_tag(tag: Option<&str>) -> bool {
+		matches!(tag, Some(MIC_TEST_RAW_TAG | MIC_TEST_NORM_TAG))
+	}
+
+	fn cancel_mic_test_recording(&mut self) {
+		if self.mic_test.is_recording {
+			self.orchestrator.cancel_mic_test_capture();
+			self.mic_test.is_recording = false;
+		}
+	}
+
+	fn toggle_mic_test_recording(&mut self, cx: &mut Context<Self>) {
+		if self.mic_test.is_recording {
+			self.mic_test.is_recording = false;
+			if let Some(summary) = self.orchestrator.stop_mic_test_capture() {
+				self.mic_test.last_clip = Some(summary);
+				self.mic_test.too_short_notice = false;
+			} else {
+				self.mic_test.too_short_notice = true;
+			}
+			cx.notify();
+			return;
+		}
+		if !self.has_audio_hw {
+			return;
+		}
+		if self.is_demo_playing {
+			self.stop_demo_playback(cx);
+		}
+		if self.orchestrator.start_mic_test_capture() {
+			self.mic_test.is_recording = true;
+			self.mic_test.too_short_notice = false;
+			cx.notify();
+		}
+	}
+
+	fn replay_mic_test(&mut self, mode: MicTestReplayMode, cx: &mut Context<Self>) {
+		let tag = match mode {
+			MicTestReplayMode::Raw => MIC_TEST_RAW_TAG,
+			MicTestReplayMode::Normalized => MIC_TEST_NORM_TAG,
+		};
+		if self.is_demo_tag_active(tag) {
+			self.stop_demo_playback(cx);
+			return;
+		}
+		if self.orchestrator.replay_mic_test(mode).is_some() {
+			self.is_demo_playing = true;
+			self.active_demo_tag = Some(SharedString::from(tag));
+			self.audio_owner = AudioPlaybackOwner::None;
+			cx.notify();
 		}
 	}
 
@@ -1150,6 +1334,19 @@ impl SpeakingCoachView {
 			}
 		}
 		let cat = category.unwrap_or(self.last_settings_category);
+		if cat == SettingsCategory::Recording {
+			let live = self.orchestrator.live_input_level();
+			self.mic_test.device_info = self.orchestrator.audio_device_info();
+			self.mic_test.live_level = live;
+			self.mic_test.peak_hold_dbfs = live.peak_dbfs;
+		} else {
+			self.cancel_mic_test_recording();
+			if self.is_demo_playing
+				&& Self::is_mic_test_playback_tag(self.active_demo_tag.as_deref())
+			{
+				self.stop_demo_playback(cx);
+			}
+		}
 		self.runtime_info = self.orchestrator.runtime_info();
 		self.bootstrap_inventory = self.orchestrator.bootstrap_inventory();
 		self.last_settings_category = cat;
@@ -1161,6 +1358,7 @@ impl SpeakingCoachView {
 	fn open_setup_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
 		self.confirm_delete_session_id = None;
 		self.cancel_course_recording();
+		self.cancel_mic_test_recording();
 		if self.active_modal.is_some() {
 			self.cancel_active_review_recording();
 			self.cancel_word_drill_recording();
@@ -1181,6 +1379,7 @@ impl SpeakingCoachView {
 
 	fn return_to_chat_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
 		self.cancel_course_recording();
+		self.cancel_mic_test_recording();
 		if self.active_modal.is_some() {
 			self.cancel_active_review_recording();
 			self.cancel_word_drill_recording();
@@ -2038,7 +2237,9 @@ impl SpeakingCoachView {
 				PipelineEvent::ReferencePlaybackChanged(playing) => {
 					self.is_demo_playing = playing;
 					if playing {
-						if self.audio_owner == AudioPlaybackOwner::None {
+						if self.audio_owner == AudioPlaybackOwner::None
+							&& !Self::is_mic_test_playback_tag(self.active_demo_tag.as_deref())
+						{
 							self.audio_owner = AudioPlaybackOwner::TeacherDemo;
 						}
 					} else {
@@ -2175,9 +2376,17 @@ impl SpeakingCoachView {
 			changed = true;
 		}
 
+		if self.active_page == ActivePage::Settings(SettingsCategory::Recording) {
+			let live = self.orchestrator.live_input_level();
+			if self.mic_test.update_live_level(live, tick_ms) || self.mic_test.is_recording {
+				changed = true;
+			}
+		}
+
 		let next_wave = self.orchestrator.waveform_snapshot();
 		if self.turn_state == TurnState::Listening
 			|| self.review_listening
+			|| self.mic_test.is_recording
 			|| self
 				.pronunciation_guide
 				.as_ref()
@@ -2434,6 +2643,7 @@ impl SpeakingCoachView {
 		self.confirm_clear_old_sessions = false;
 		self.confirm_clear_reviews = false;
 		self.cancel_course_recording();
+		self.cancel_mic_test_recording();
 		if modal != ActiveModal::PronunciationGuide {
 			self.return_to_modal = None;
 		}
@@ -2693,6 +2903,13 @@ impl SpeakingCoachView {
 				return;
 			}
 			if matches!(self.active_page, ActivePage::Settings(_)) {
+				if self.mic_test.is_recording {
+					self.cancel_mic_test_recording();
+					self.status_banner =
+						SharedString::from(self.strings().status_recording_cancelled);
+					cx.notify();
+					return;
+				}
 				self.return_to_chat_page(window, cx);
 				return;
 			}
@@ -3153,6 +3370,7 @@ impl SpeakingCoachView {
 	) {
 		self.confirm_delete_session_id = None;
 		self.cancel_course_recording();
+		self.cancel_mic_test_recording();
 		if session_id == self.orchestrator.active_session_id() {
 			self.return_to_chat_page(window, cx);
 			return;
@@ -3184,6 +3402,7 @@ impl SpeakingCoachView {
 	fn start_new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
 		self.confirm_delete_session_id = None;
 		self.cancel_course_recording();
+		self.cancel_mic_test_recording();
 		if self.turns.is_empty()
 			&& self.streaming_assistant.is_none()
 			&& self.mission.custom_title.is_none()
@@ -3833,11 +4052,20 @@ impl SpeakingCoachView {
 					.gap_2()
 					.child(
 						div()
+							.id("footer-audio-status")
 							.flex()
 							.items_center()
 							.gap(px(6.0))
 							.min_w(px(0.0))
 							.overflow_hidden()
+							.cursor_pointer()
+							.on_click(cx.listener(|view, _, window, cx| {
+								view.open_settings_page(
+									Some(SettingsCategory::Recording),
+									window,
+									cx,
+								);
+							}))
 							.child(
 								div()
 									.w(px(6.0))
@@ -3889,6 +4117,7 @@ impl SpeakingCoachView {
 
 	fn render_inline_waveform(&self) -> AnyElement {
 		let bar_color = if self.review_listening
+			|| self.mic_test.is_recording
 			|| self
 				.pronunciation_guide
 				.as_ref()
@@ -9796,6 +10025,325 @@ impl SpeakingCoachView {
 					);
 			}
 			SettingsCategory::Recording => {
+				let live = self.mic_test.live_level;
+				let header_status = if self.mic_test.is_recording
+					|| live.status != AudioLevelStatus::Silent
+				{
+					live.status
+				} else if let Some(clip) = self.mic_test.last_clip {
+					clip.metrics.status
+				} else {
+					live.status
+				};
+				let (header_status_label, header_status_tone) =
+					mic_status_label_and_tone(header_status, s);
+				let (_, live_tone) = mic_status_label_and_tone(live.status, s);
+				let live_colors = live_tone.colors();
+				let rms_frac = dbfs_to_meter_fraction(live.rms_dbfs);
+				let peak_hold_frac = dbfs_to_meter_fraction(self.mic_test.peak_hold_dbfs);
+				let target_frac = dbfs_to_meter_fraction(MIC_TARGET_DBFS);
+
+				let input_summary = format_audio_device_summary(
+					self.mic_test.device_info.input_device_name.as_deref(),
+					self.mic_test.device_info.input_sample_rate_hz,
+					self.mic_test.device_info.input_channels,
+					s.settings_mic_device_none,
+				);
+				let output_summary = format_audio_device_summary(
+					self.mic_test.device_info.output_device_name.as_deref(),
+					self.mic_test.device_info.output_sample_rate_hz,
+					self.mic_test.device_info.output_channels,
+					s.settings_mic_device_none,
+				);
+
+				let mut mic_controls = div().flex().flex_wrap().items_center().gap_2().child(
+					action_button(
+						"btn-mic-test-record",
+						if self.mic_test.is_recording {
+							s.settings_mic_stop_btn
+						} else {
+							s.settings_mic_record_btn
+						},
+						if self.mic_test.is_recording {
+							ButtonVariant::Tinted(StatusTone::Bad)
+						} else {
+							ButtonVariant::Primary
+						},
+						self.has_audio_hw,
+						cx.listener(|view, _, _, cx| view.toggle_mic_test_recording(cx)),
+					),
+				);
+
+				if self.mic_test.is_recording {
+					mic_controls = mic_controls.child(self.render_inline_waveform());
+				} else if let Some(clip) = self.mic_test.last_clip {
+					let raw_active = self.is_demo_tag_active(MIC_TEST_RAW_TAG);
+					let norm_active = self.is_demo_tag_active(MIC_TEST_NORM_TAG);
+					mic_controls = mic_controls
+						.child(action_button(
+							"btn-mic-test-replay-raw",
+							if raw_active {
+								s.settings_mic_stop_playback_btn
+							} else {
+								s.settings_mic_replay_raw_btn
+							},
+							if raw_active {
+								ButtonVariant::Tonal
+							} else {
+								ButtonVariant::Subtle
+							},
+							self.has_audio_hw,
+							cx.listener(|view, _, _, cx| {
+								view.replay_mic_test(MicTestReplayMode::Raw, cx);
+							}),
+						))
+						.child(action_button(
+							"btn-mic-test-replay-norm",
+							if norm_active {
+								SharedString::from(s.settings_mic_stop_playback_btn)
+							} else {
+								SharedString::from(i18n::fmt_mic_replay_norm_btn(
+									locale,
+									clip.recommended_replay_gain_db,
+								))
+							},
+							if norm_active {
+								ButtonVariant::Tinted(StatusTone::Good)
+							} else {
+								ButtonVariant::Tonal
+							},
+							self.has_audio_hw,
+							cx.listener(|view, _, _, cx| {
+								view.replay_mic_test(MicTestReplayMode::Normalized, cx);
+							}),
+						));
+				}
+
+				let mut mic_card = settings_card()
+					.child(
+						div()
+							.w_full()
+							.flex()
+							.items_center()
+							.justify_between()
+							.gap_2()
+							.child(section_label(s.settings_mic_test_title))
+							.child(status_pill(header_status_label, header_status_tone, true)),
+					)
+					.child(
+						div()
+							.text_xs()
+							.text_color(theme::text_muted())
+							.child(s.settings_mic_test_desc),
+					)
+					.child(
+						div()
+							.w_full()
+							.p_3()
+							.rounded_lg()
+							.bg(theme::bg_elevated())
+							.border_1()
+							.border_color(theme::border_subtle())
+							.flex()
+							.flex_col()
+							.gap(px(6.0))
+							.child(
+								div()
+									.w_full()
+									.flex()
+									.items_center()
+									.justify_between()
+									.gap_3()
+									.child(
+										div()
+											.text_xs()
+											.text_color(theme::text_muted())
+											.flex_shrink_0()
+											.child(s.settings_mic_input_device),
+									)
+									.child(
+										div()
+											.text_xs()
+											.text_color(
+												if self.mic_test.device_info.input_device_name.is_some()
+												{
+													theme::text_primary()
+												} else {
+													theme::text_muted()
+												},
+											)
+											.whitespace_nowrap()
+											.overflow_hidden()
+											.text_ellipsis()
+											.child(input_summary),
+									),
+							)
+							.child(
+								div()
+									.w_full()
+									.flex()
+									.items_center()
+									.justify_between()
+									.gap_3()
+									.child(
+										div()
+											.text_xs()
+											.text_color(theme::text_muted())
+											.flex_shrink_0()
+											.child(s.settings_mic_output_device),
+									)
+									.child(
+										div()
+											.text_xs()
+											.text_color(
+												if self.mic_test.device_info.output_device_name.is_some()
+												{
+													theme::text_primary()
+												} else {
+													theme::text_muted()
+												},
+											)
+											.whitespace_nowrap()
+											.overflow_hidden()
+											.text_ellipsis()
+											.child(output_summary),
+									),
+							),
+					)
+					.child(
+						div()
+							.w_full()
+							.flex()
+							.flex_col()
+							.gap(px(6.0))
+							.child(
+								div()
+									.w_full()
+									.flex()
+									.items_center()
+									.justify_between()
+									.gap_2()
+									.child(
+										div()
+											.text_xs()
+											.font_weight(FontWeight::MEDIUM)
+											.text_color(theme::text_secondary())
+											.child(s.settings_mic_live_level),
+									)
+									.child(
+										div()
+											.text_xs()
+											.text_color(theme::text_muted())
+											.child(format_live_level_readout(
+												live.rms_dbfs,
+												live.peak_dbfs,
+											)),
+									),
+							)
+							.child(
+								div()
+									.relative()
+									.w_full()
+									.h(px(10.0))
+									.rounded_full()
+									.bg(theme::bg_elevated())
+									.border_1()
+									.border_color(theme::border_subtle())
+									.overflow_hidden()
+									.child(
+										div()
+											.absolute()
+											.top_0()
+											.bottom_0()
+											.left_0()
+											.w(relative(rms_frac))
+											.rounded_full()
+											.bg(live_colors.dot),
+									)
+									.child(
+										div()
+											.absolute()
+											.top_0()
+											.bottom_0()
+											.left(relative(target_frac))
+											.w(px(1.5))
+											.bg(theme::border_strong()),
+									)
+									.when(peak_hold_frac > 0.01, |el| {
+										el.child(
+											div()
+												.absolute()
+												.top_0()
+												.bottom_0()
+												.left(relative(peak_hold_frac.min(0.992)))
+												.w(px(2.5))
+												.rounded_full()
+												.bg(live_colors.fg),
+										)
+									}),
+							),
+					)
+					.child(mic_controls);
+
+				if self.mic_test.too_short_notice {
+					let warn = StatusTone::Warn.colors();
+					mic_card = mic_card.child(
+						div()
+							.w_full()
+							.p_3()
+							.rounded_lg()
+							.bg(warn.bg)
+							.border_1()
+							.border_color(warn.border)
+							.text_xs()
+							.text_color(warn.fg)
+							.child(s.settings_mic_too_short),
+					);
+				} else if let Some(clip) = self.mic_test.last_clip {
+					let (clip_label, clip_tone) =
+						mic_status_label_and_tone(clip.metrics.status, s);
+					let clip_hint = mic_status_hint(clip.metrics.status, s);
+					mic_card = mic_card.child(
+						div()
+							.w_full()
+							.p_3()
+							.rounded_lg()
+							.bg(theme::bg_elevated())
+							.border_1()
+							.border_color(theme::border_subtle())
+							.flex()
+							.flex_col()
+							.gap(px(6.0))
+							.child(
+								div()
+									.w_full()
+									.flex()
+									.items_center()
+									.justify_between()
+									.gap_2()
+									.child(
+										div()
+											.text_xs()
+											.font_weight(FontWeight::MEDIUM)
+											.text_color(theme::text_primary())
+											.child(i18n::fmt_mic_clip_stats(
+												locale,
+												clip.duration_ms,
+												clip.metrics.active_rms_dbfs,
+												clip.metrics.peak_dbfs,
+											)),
+									)
+									.child(status_pill(clip_label, clip_tone, true)),
+							)
+							.child(
+								div()
+									.text_xs()
+									.text_color(theme::text_secondary())
+									.child(clip_hint),
+							),
+					);
+				}
+
 				let mode_row = div()
 					.flex()
 					.flex_wrap()
@@ -9831,6 +10379,7 @@ impl SpeakingCoachView {
 
 				let is_hands_free = self.settings.turn_mode == TurnModeConfig::HandsFree;
 				content = content
+					.child(mic_card)
 					.child(
 						settings_card()
 							.child(section_label(s.settings_turn_mode))
@@ -14440,5 +14989,97 @@ mod tests {
 		state.on_completed(false);
 		assert!(matches!(state, BootstrapUiState::NotNeeded));
 		assert!(state.progress().is_none());
+	}
+
+	#[test]
+	fn dbfs_to_meter_fraction_maps_range_and_clamps_bounds() {
+		assert_eq!(dbfs_to_meter_fraction(-96.0), 0.0);
+		assert_eq!(dbfs_to_meter_fraction(-60.0), 0.0);
+		assert!((dbfs_to_meter_fraction(-30.0) - 0.5).abs() < 1e-6);
+		assert!((dbfs_to_meter_fraction(-20.0) - (2.0 / 3.0)).abs() < 1e-6);
+		assert_eq!(dbfs_to_meter_fraction(0.0), 1.0);
+		assert_eq!(dbfs_to_meter_fraction(6.0), 1.0);
+		assert_eq!(dbfs_to_meter_fraction(f32::NAN), 0.0);
+		assert_eq!(dbfs_to_meter_fraction(f32::NEG_INFINITY), 0.0);
+	}
+
+	#[test]
+	fn format_audio_device_summary_formats_details_and_fallback() {
+		assert_eq!(
+			format_audio_device_summary(None, Some(48_000), Some(2), "No audio device"),
+			"No audio device"
+		);
+		assert_eq!(
+			format_audio_device_summary(Some("   "), Some(48_000), Some(2), "No audio device"),
+			"No audio device"
+		);
+		assert_eq!(
+			format_audio_device_summary(
+				Some("Microphone Array"),
+				Some(48_000),
+				Some(2),
+				"No audio device",
+			),
+			"Microphone Array (48 kHz · 2ch)"
+		);
+		assert_eq!(
+			format_audio_device_summary(Some("USB Mic"), Some(44_100), Some(1), "No audio device"),
+			"USB Mic (44.1 kHz · 1ch)"
+		);
+		assert_eq!(
+			format_audio_device_summary(Some("Headset"), None, None, "No audio device"),
+			"Headset"
+		);
+	}
+
+	#[test]
+	fn mic_status_label_and_tone_maps_all_statuses() {
+		let s = i18n::strings(UiLocale::En);
+		assert_eq!(
+			mic_status_label_and_tone(AudioLevelStatus::Silent, s),
+			(s.settings_mic_status_silent, StatusTone::Neutral)
+		);
+		assert_eq!(
+			mic_status_label_and_tone(AudioLevelStatus::TooQuiet, s),
+			(s.settings_mic_status_quiet, StatusTone::Warn)
+		);
+		assert_eq!(
+			mic_status_label_and_tone(AudioLevelStatus::Good, s),
+			(s.settings_mic_status_good, StatusTone::Good)
+		);
+		assert_eq!(
+			mic_status_label_and_tone(AudioLevelStatus::TooLoud, s),
+			(s.settings_mic_status_loud, StatusTone::Bad)
+		);
+	}
+
+	#[test]
+	fn mic_test_peak_hold_rises_immediately_and_decays_smoothly() {
+		let quiet = LiveInputLevel {
+			rms_dbfs: -60.0,
+			peak_dbfs: -50.0,
+			linear_rms: 0.001,
+			linear_peak: 0.003,
+			status: AudioLevelStatus::Silent,
+		};
+		let loud = LiveInputLevel {
+			rms_dbfs: -18.0,
+			peak_dbfs: -10.0,
+			linear_rms: 0.12,
+			linear_peak: 0.31,
+			status: AudioLevelStatus::Good,
+		};
+		let mut state = MicTestUiState::new(AudioDeviceInfo::default(), quiet);
+		assert_eq!(state.peak_hold_dbfs, -50.0);
+
+		assert!(state.update_live_level(loud, 50));
+		assert_eq!(state.peak_hold_dbfs, -10.0);
+
+		assert!(state.update_live_level(quiet, 500));
+		assert!((state.peak_hold_dbfs - -17.0).abs() < 1e-4);
+
+		assert!(state.update_live_level(quiet, 5_000));
+		assert_eq!(state.peak_hold_dbfs, -50.0);
+		assert!(!state.update_live_level(quiet, 50));
 	}
 }

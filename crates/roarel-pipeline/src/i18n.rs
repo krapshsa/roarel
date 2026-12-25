@@ -217,6 +217,26 @@ pub struct Strings {
 	pub settings_mode_ptt: &'static str,
 	pub settings_mode_hands_free: &'static str,
 	pub settings_silence_grace: &'static str,
+	pub settings_mic_test_title: &'static str,
+	pub settings_mic_test_desc: &'static str,
+	pub settings_mic_input_device: &'static str,
+	pub settings_mic_output_device: &'static str,
+	pub settings_mic_device_none: &'static str,
+	pub settings_mic_live_level: &'static str,
+	pub settings_mic_status_silent: &'static str,
+	pub settings_mic_status_quiet: &'static str,
+	pub settings_mic_status_good: &'static str,
+	pub settings_mic_status_loud: &'static str,
+	pub settings_mic_record_btn: &'static str,
+	pub settings_mic_stop_btn: &'static str,
+	pub settings_mic_replay_raw_btn: &'static str,
+	pub settings_mic_replay_norm_btn: &'static str,
+	pub settings_mic_stop_playback_btn: &'static str,
+	pub settings_mic_too_short: &'static str,
+	pub settings_mic_hint_quiet: &'static str,
+	pub settings_mic_hint_good: &'static str,
+	pub settings_mic_hint_loud: &'static str,
+	pub settings_mic_hint_silent: &'static str,
 	pub settings_saved_status: &'static str,
 	pub settings_test_voice_sample: &'static str,
 	pub settings_test_voice_sample_uk: &'static str,
@@ -632,6 +652,26 @@ pub const ZH_TW: Strings = Strings {
 	settings_mode_ptt: "按住空白鍵說話 (PTT)",
 	settings_mode_hands_free: "免持自動收音 (VAD)",
 	settings_silence_grace: "免持靜音等待時間",
+	settings_mic_test_title: "麥克風與音量測試",
+	settings_mic_test_desc: "檢查即時收音音量，並試錄對照原始錄音與增強重播音量。",
+	settings_mic_input_device: "輸入裝置",
+	settings_mic_output_device: "輸出裝置",
+	settings_mic_device_none: "未偵測到音訊裝置",
+	settings_mic_live_level: "即時輸入音量",
+	settings_mic_status_silent: "無訊號",
+	settings_mic_status_quiet: "偏小聲",
+	settings_mic_status_good: "音量適中",
+	settings_mic_status_loud: "過大爆音",
+	settings_mic_record_btn: "開始試錄",
+	settings_mic_stop_btn: "停止試錄",
+	settings_mic_replay_raw_btn: "原音重播 (1.0x)",
+	settings_mic_replay_norm_btn: "增強重播",
+	settings_mic_stop_playback_btn: "停止播放",
+	settings_mic_too_short: "試錄時間太短（至少 0.2 秒），請再試一次。",
+	settings_mic_hint_quiet: "錄音訊號偏小，建議提高系統麥克風增益或靠近麥克風；重播對話時會自動適度增強音量。",
+	settings_mic_hint_good: "收音音量在理想範圍（目標約 -20 dBFS），與導師語音音量一致。",
+	settings_mic_hint_loud: "峰值接近爆音，建議稍微調低系統麥克風增益或離麥克風遠一點。",
+	settings_mic_hint_silent: "未偵測到有效語音，請確認系統預設麥克風是否開啟或被靜音。",
 	settings_saved_status: "設定已自動儲存",
 	settings_test_voice_sample: "Hi! I'm Roarel, your English speaking coach. Ready when you are.",
 	settings_test_voice_sample_uk: "Hello! I'm Roarel, your British English speaking coach. Shall we get started?",
@@ -1047,6 +1087,26 @@ pub const ZH_CN: Strings = Strings {
 	settings_mode_ptt: "按住空格键说话 (PTT)",
 	settings_mode_hands_free: "免提自动收音 (VAD)",
 	settings_silence_grace: "免提静音等待时间",
+	settings_mic_test_title: "麦克风与音量测试",
+	settings_mic_test_desc: "检查实时收音音量，并试录对照原始录音与增强重播音量。",
+	settings_mic_input_device: "输入设备",
+	settings_mic_output_device: "输出设备",
+	settings_mic_device_none: "未检测到音频设备",
+	settings_mic_live_level: "实时输入音量",
+	settings_mic_status_silent: "无信号",
+	settings_mic_status_quiet: "偏小声",
+	settings_mic_status_good: "音量适中",
+	settings_mic_status_loud: "过大爆音",
+	settings_mic_record_btn: "开始试录",
+	settings_mic_stop_btn: "停止试录",
+	settings_mic_replay_raw_btn: "原音重播 (1.0x)",
+	settings_mic_replay_norm_btn: "增强重播",
+	settings_mic_stop_playback_btn: "停止播放",
+	settings_mic_too_short: "试录时间太短（至少 0.2 秒），请再试一次。",
+	settings_mic_hint_quiet: "录音信号偏小，建议提高系统麦克风增益或靠近麦克风；重播对话时会自动适度增强音量。",
+	settings_mic_hint_good: "收音音量在理想范围（目标约 -20 dBFS），与导师语音音量一致。",
+	settings_mic_hint_loud: "峰值接近爆音，建议稍微调低系统麦克风增益或离麦克风远一点。",
+	settings_mic_hint_silent: "未检测到有效语音，请确认系统默认麦克风是否开启或被静音。",
 	settings_saved_status: "设置已自动保存",
 	settings_test_voice_sample: "Hi! I'm Roarel, your English speaking coach. Ready when you are.",
 	settings_test_voice_sample_uk: "Hello! I'm Roarel, your British English speaking coach. Shall we get started?",
@@ -1462,6 +1522,26 @@ pub const EN: Strings = Strings {
 	settings_mode_ptt: "Push-to-Talk (Space)",
 	settings_mode_hands_free: "Hands-Free (VAD)",
 	settings_silence_grace: "Silence Grace Period",
+	settings_mic_test_title: "Microphone & Level Test",
+	settings_mic_test_desc: "Check live mic input level and compare raw recording volume against normalized replay.",
+	settings_mic_input_device: "Input Device",
+	settings_mic_output_device: "Output Device",
+	settings_mic_device_none: "No audio device detected",
+	settings_mic_live_level: "Live Input Level",
+	settings_mic_status_silent: "Silent",
+	settings_mic_status_quiet: "Too Quiet",
+	settings_mic_status_good: "Good Level",
+	settings_mic_status_loud: "Too Loud",
+	settings_mic_record_btn: "Record Test",
+	settings_mic_stop_btn: "Stop Recording",
+	settings_mic_replay_raw_btn: "Replay Raw (1.0x)",
+	settings_mic_replay_norm_btn: "Replay Boosted",
+	settings_mic_stop_playback_btn: "Stop Playback",
+	settings_mic_too_short: "Test recording was too short (min 0.2s). Try again.",
+	settings_mic_hint_quiet: "Input signal is quiet. Raise your OS mic level or move closer; conversation replay applies safe automatic boost.",
+	settings_mic_hint_good: "Input level is in the target range (around -20 dBFS), matching AI tutor playback.",
+	settings_mic_hint_loud: "Peak is near clipping. Lower your OS mic gain or step back slightly.",
+	settings_mic_hint_silent: "No voice signal detected. Verify your default microphone is enabled and unmuted.",
 	settings_saved_status: "Settings saved",
 	settings_test_voice_sample: "Hi! I'm Roarel, your English speaking coach. Ready when you are.",
 	settings_test_voice_sample_uk: "Hello! I'm Roarel, your British English speaking coach. Shall we get started?",
@@ -2059,6 +2139,32 @@ pub fn fmt_grace_seconds(grace_ms: u32) -> String {
 	format!("{:.1}s", grace_ms as f32 / 1000.0)
 }
 
+pub fn fmt_mic_replay_norm_btn(locale: UiLocale, gain_db: f32) -> String {
+	let label = strings(locale).settings_mic_replay_norm_btn;
+	let clamped = gain_db.max(0.0);
+	format!("{label} (+{clamped:.1} dB)")
+}
+
+pub fn fmt_mic_clip_stats(
+	locale: UiLocale,
+	duration_ms: u32,
+	active_rms_dbfs: f32,
+	peak_dbfs: f32,
+) -> String {
+	let secs = duration_ms as f32 / 1000.0;
+	match locale {
+		UiLocale::ZhTw => {
+			format!("{secs:.1} 秒 · 有效音量 {active_rms_dbfs:.1} dBFS · 峰值 {peak_dbfs:.1} dBFS")
+		}
+		UiLocale::ZhCn => {
+			format!("{secs:.1} 秒 · 有效音量 {active_rms_dbfs:.1} dBFS · 峰值 {peak_dbfs:.1} dBFS")
+		}
+		UiLocale::En => {
+			format!("{secs:.1}s · Active {active_rms_dbfs:.1} dBFS · Peak {peak_dbfs:.1} dBFS")
+		}
+	}
+}
+
 pub fn fmt_confirm_clear_sessions(locale: UiLocale, count: usize) -> String {
 	match locale {
 		UiLocale::ZhTw => format!("確認清理 ({count})"),
@@ -2544,6 +2650,26 @@ mod tests {
 			("settings_mode_ptt", s.settings_mode_ptt),
 			("settings_mode_hands_free", s.settings_mode_hands_free),
 			("settings_silence_grace", s.settings_silence_grace),
+			("settings_mic_test_title", s.settings_mic_test_title),
+			("settings_mic_test_desc", s.settings_mic_test_desc),
+			("settings_mic_input_device", s.settings_mic_input_device),
+			("settings_mic_output_device", s.settings_mic_output_device),
+			("settings_mic_device_none", s.settings_mic_device_none),
+			("settings_mic_live_level", s.settings_mic_live_level),
+			("settings_mic_status_silent", s.settings_mic_status_silent),
+			("settings_mic_status_quiet", s.settings_mic_status_quiet),
+			("settings_mic_status_good", s.settings_mic_status_good),
+			("settings_mic_status_loud", s.settings_mic_status_loud),
+			("settings_mic_record_btn", s.settings_mic_record_btn),
+			("settings_mic_stop_btn", s.settings_mic_stop_btn),
+			("settings_mic_replay_raw_btn", s.settings_mic_replay_raw_btn),
+			("settings_mic_replay_norm_btn", s.settings_mic_replay_norm_btn),
+			("settings_mic_stop_playback_btn", s.settings_mic_stop_playback_btn),
+			("settings_mic_too_short", s.settings_mic_too_short),
+			("settings_mic_hint_quiet", s.settings_mic_hint_quiet),
+			("settings_mic_hint_good", s.settings_mic_hint_good),
+			("settings_mic_hint_loud", s.settings_mic_hint_loud),
+			("settings_mic_hint_silent", s.settings_mic_hint_silent),
 			("settings_saved_status", s.settings_saved_status),
 			("settings_test_voice_sample", s.settings_test_voice_sample),
 			("settings_test_voice_sample_uk", s.settings_test_voice_sample_uk),
@@ -3021,6 +3147,30 @@ mod tests {
 		assert_eq!(fmt_audio_replay_error(UiLocale::ZhCn, "missing"), "音频重播错误：missing");
 		assert_eq!(fmt_engine_load_failed(UiLocale::En, "oom"), "Engine load failed: oom");
 		assert_eq!(fmt_grace_seconds(1800), "1.8s");
+		assert_eq!(
+			fmt_mic_replay_norm_btn(UiLocale::ZhTw, 12.4),
+			"增強重播 (+12.4 dB)"
+		);
+		assert_eq!(
+			fmt_mic_replay_norm_btn(UiLocale::ZhCn, 12.4),
+			"增强重播 (+12.4 dB)"
+		);
+		assert_eq!(
+			fmt_mic_replay_norm_btn(UiLocale::En, 12.4),
+			"Replay Boosted (+12.4 dB)"
+		);
+		assert_eq!(
+			fmt_mic_clip_stats(UiLocale::ZhTw, 1500, -38.2, -24.0),
+			"1.5 秒 · 有效音量 -38.2 dBFS · 峰值 -24.0 dBFS"
+		);
+		assert_eq!(
+			fmt_mic_clip_stats(UiLocale::ZhCn, 1500, -38.2, -24.0),
+			"1.5 秒 · 有效音量 -38.2 dBFS · 峰值 -24.0 dBFS"
+		);
+		assert_eq!(
+			fmt_mic_clip_stats(UiLocale::En, 1500, -38.2, -24.0),
+			"1.5s · Active -38.2 dBFS · Peak -24.0 dBFS"
+		);
 		assert_eq!(fmt_confirm_clear_sessions(UiLocale::ZhTw, 4), "確認清理 (4)");
 		assert_eq!(fmt_confirm_clear_sessions(UiLocale::ZhCn, 4), "确认清理 (4)");
 		assert_eq!(fmt_confirm_clear_sessions(UiLocale::En, 4), "Confirm Clear (4)");

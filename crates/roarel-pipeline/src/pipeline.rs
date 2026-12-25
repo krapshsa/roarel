@@ -1,4 +1,8 @@
 use roarel_audio::engine::AudioEngine;
+pub use roarel_audio::level::{
+	AudioDeviceInfo, AudioLevelMetrics, AudioLevelStatus, LiveInputLevel, ReplayNormalization,
+};
+use roarel_audio::level::compute_replay_normalization;
 use roarel_audio::resample::resample_mono_sinc;
 use roarel_audio::wav::{
 	f32_to_i16_pcm, i16_to_f32_pcm, read_pcm_i16_wav, write_pcm_i16_wav_atomic,
@@ -98,6 +102,35 @@ pub struct CourseDrillOutcome {
 	pub progress: CourseDrillProgress,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicTestReplayMode {
+	Raw,
+	Normalized,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MicTestClipSummary {
+	pub duration_ms: u32,
+	pub metrics: AudioLevelMetrics,
+	pub recommended_replay_gain_db: f32,
+}
+
+#[derive(Debug, Clone)]
+struct StoredMicTestClip {
+	pcm_i16: Vec<i16>,
+	summary: MicTestClipSummary,
+}
+
+#[derive(Debug, Clone, Default)]
+enum MicTestState {
+	#[default]
+	Idle,
+	IdleWithClip(StoredMicTestClip),
+	Recording {
+		previous: Option<StoredMicTestClip>,
+	},
+}
+
 #[derive(Debug, Clone)]
 pub enum PipelineEvent {
 	SetupRequired(Box<BootstrapInventory>),
@@ -183,6 +216,8 @@ struct OrchestratorState {
 	active_sprint_round: Option<ActiveSprintRound>,
 	last_word_drill_pcm: Option<Vec<i16>>,
 	last_course_drill_pcm: Option<Vec<i16>>,
+	mic_test: MicTestState,
+	last_replay_normalization: Option<ReplayNormalization>,
 	mission_target_turns: u8,
 	mission_target_phrases: Vec<String>,
 	scenario_directive: Option<String>,
@@ -318,6 +353,8 @@ impl CoachOrchestrator {
 			active_sprint_round: None,
 			last_word_drill_pcm: None,
 			last_course_drill_pcm: None,
+			mic_test: MicTestState::Idle,
+			last_replay_normalization: None,
 			mission_target_turns,
 			mission_target_phrases: Vec::new(),
 			scenario_directive: None,
@@ -1263,6 +1300,7 @@ impl CoachOrchestrator {
 				|| st.active_word_drill.is_some()
 				|| st.active_course_drill.is_some()
 				|| st.active_sprint_round.is_some()
+				|| matches!(st.mic_test, MicTestState::Recording { .. })
 			{
 				return;
 			}
@@ -1400,20 +1438,48 @@ impl CoachOrchestrator {
 	}
 
 	fn trigger_barge_in_or_cancel(&self) {
-		let (was_ref_running, was_review_drill, was_word_drill, was_course_drill, was_sprint) = {
+		let (
+			was_ref_running,
+			was_review_drill,
+			was_word_drill,
+			was_course_drill,
+			was_sprint,
+			was_mic_test,
+		) = {
 			let mut st = self.inner.lock().unwrap();
 			if let Some(cancel) = st.active_fast_cancel.take() {
 				cancel.cancel();
 			}
 			let ref_running = Self::cancel_reference_in_state(&mut st);
+			st.last_replay_normalization = None;
 			let review_drill = st.active_review_drill.take().is_some();
 			let word_drill = st.active_word_drill.take().is_some();
 			let course_drill = st.active_course_drill.take().is_some();
 			let sprint = st.active_sprint_round.take().is_some();
+			let mic_test = match std::mem::take(&mut st.mic_test) {
+				MicTestState::Recording { previous } => {
+					st.mic_test = match previous {
+						Some(clip) => MicTestState::IdleWithClip(clip),
+						None => MicTestState::Idle,
+					};
+					true
+				}
+				other => {
+					st.mic_test = other;
+					false
+				}
+			};
 			st.turn_state = TurnState::Idle;
-			(ref_running, review_drill, word_drill, course_drill, sprint)
+			(
+				ref_running,
+				review_drill,
+				word_drill,
+				course_drill,
+				sprint,
+				mic_test,
+			)
 		};
-		if was_review_drill || was_word_drill || was_course_drill || was_sprint {
+		if was_review_drill || was_word_drill || was_course_drill || was_sprint || was_mic_test {
 			let _ = self.audio.stop_capture_i16();
 		}
 		if was_review_drill {
@@ -1633,6 +1699,7 @@ impl CoachOrchestrator {
 		{
 			let mut st = self.inner.lock().unwrap();
 			Self::cancel_reference_in_state(&mut st);
+			st.last_replay_normalization = None;
 		}
 		self.audio.flush_playback_immediately();
 		let _ = self.ui_tx.send(PipelineEvent::ReferencePlaybackChanged(false));
@@ -1640,6 +1707,129 @@ impl CoachOrchestrator {
 
 	pub fn is_audio_playing(&self) -> bool {
 		self.audio.is_playing() || self.inner.lock().unwrap().reference_tts_running
+	}
+
+	pub fn audio_device_info(&self) -> AudioDeviceInfo {
+		self.audio.device_info()
+	}
+
+	pub fn live_input_level(&self) -> LiveInputLevel {
+		self.audio.live_input_level()
+	}
+
+	pub fn last_replay_normalization(&self) -> Option<ReplayNormalization> {
+		self.inner.lock().unwrap().last_replay_normalization
+	}
+
+	pub fn start_mic_test_capture(&self) -> bool {
+		let can_start = {
+			let mut st = self.inner.lock().unwrap();
+			if st.turn_state == TurnState::Listening
+				|| st.active_review_drill.is_some()
+				|| st.active_word_drill.is_some()
+				|| st.active_course_drill.is_some()
+				|| st.active_sprint_round.is_some()
+				|| matches!(st.mic_test, MicTestState::Recording { .. })
+			{
+				false
+			} else {
+				let previous = match std::mem::take(&mut st.mic_test) {
+					MicTestState::Idle => None,
+					MicTestState::IdleWithClip(clip) => Some(clip),
+					MicTestState::Recording { previous } => previous,
+				};
+				st.mic_test = MicTestState::Recording { previous };
+				true
+			}
+		};
+		if !can_start {
+			return false;
+		}
+		self.stop_reference_playback();
+		self.audio.start_capture();
+		true
+	}
+
+	pub fn stop_mic_test_capture(&self) -> Option<MicTestClipSummary> {
+		let previous = {
+			let mut st = self.inner.lock().unwrap();
+			match std::mem::take(&mut st.mic_test) {
+				MicTestState::Recording { previous } => previous,
+				other => {
+					st.mic_test = other;
+					return None;
+				}
+			}
+		};
+		let (pcm_i16, duration_ms) = self.audio.stop_capture_i16();
+		if pcm_i16.is_empty() || duration_ms < 150 {
+			let mut st = self.inner.lock().unwrap();
+			st.mic_test = match previous {
+				Some(clip) => MicTestState::IdleWithClip(clip),
+				None => MicTestState::Idle,
+			};
+			return None;
+		}
+		let f32s = i16_to_f32_pcm(&pcm_i16);
+		let norm = compute_replay_normalization(&f32s, STANDARD_SAMPLE_RATE_HZ);
+		let summary = MicTestClipSummary {
+			duration_ms,
+			metrics: norm.input_metrics,
+			recommended_replay_gain_db: norm.gain_db,
+		};
+		self.inner.lock().unwrap().mic_test =
+			MicTestState::IdleWithClip(StoredMicTestClip { pcm_i16, summary });
+		Some(summary)
+	}
+
+	pub fn cancel_mic_test_capture(&self) {
+		let was_recording = {
+			let mut st = self.inner.lock().unwrap();
+			match std::mem::take(&mut st.mic_test) {
+				MicTestState::Recording { previous } => {
+					st.mic_test = match previous {
+						Some(clip) => MicTestState::IdleWithClip(clip),
+						None => MicTestState::Idle,
+					};
+					true
+				}
+				other => {
+					st.mic_test = other;
+					false
+				}
+			}
+		};
+		if was_recording {
+			let _ = self.audio.stop_capture_i16();
+		}
+	}
+
+	pub fn replay_mic_test(&self, mode: MicTestReplayMode) -> Option<MicTestClipSummary> {
+		let clip = {
+			let st = self.inner.lock().unwrap();
+			match &st.mic_test {
+				MicTestState::IdleWithClip(clip) => clip.clone(),
+				MicTestState::Idle | MicTestState::Recording { .. } => return None,
+			}
+		};
+		self.stop_reference_playback();
+		match mode {
+			MicTestReplayMode::Raw => {
+				self.audio
+					.enqueue_playback_i16(&clip.pcm_i16, STANDARD_SAMPLE_RATE_HZ);
+				self.inner.lock().unwrap().last_replay_normalization = None;
+			}
+			MicTestReplayMode::Normalized => {
+				let norm = self
+					.audio
+					.enqueue_replay_i16(&clip.pcm_i16, STANDARD_SAMPLE_RATE_HZ);
+				self.inner.lock().unwrap().last_replay_normalization = Some(norm);
+			}
+		}
+		let _ = self
+			.ui_tx
+			.send(PipelineEvent::ReferencePlaybackChanged(true));
+		Some(clip.summary)
 	}
 
 	pub fn generate_shadowing_overlay(
@@ -1936,8 +2126,10 @@ impl CoachOrchestrator {
 		let pcm = self.inner.lock().unwrap().last_word_drill_pcm.clone();
 		if let Some(pcm) = pcm {
 			self.stop_reference_playback();
-			self.audio
-				.enqueue_playback_i16(&pcm, STANDARD_SAMPLE_RATE_HZ);
+			let norm = self
+				.audio
+				.enqueue_replay_i16(&pcm, STANDARD_SAMPLE_RATE_HZ);
+			self.inner.lock().unwrap().last_replay_normalization = Some(norm);
 			let _ = self
 				.ui_tx
 				.send(PipelineEvent::ReferencePlaybackChanged(true));
@@ -2086,8 +2278,10 @@ impl CoachOrchestrator {
 		let pcm = self.inner.lock().unwrap().last_course_drill_pcm.clone();
 		if let Some(pcm) = pcm {
 			self.stop_reference_playback();
-			self.audio
-				.enqueue_playback_i16(&pcm, STANDARD_SAMPLE_RATE_HZ);
+			let norm = self
+				.audio
+				.enqueue_replay_i16(&pcm, STANDARD_SAMPLE_RATE_HZ);
+			self.inner.lock().unwrap().last_replay_normalization = Some(norm);
 			let _ = self
 				.ui_tx
 				.send(PipelineEvent::ReferencePlaybackChanged(true));
@@ -2466,12 +2660,13 @@ impl CoachOrchestrator {
 		let full_path = self.config.resolve_rel(audio_rel_path);
 		let (samples, sr) = read_pcm_i16_wav(&full_path)?;
 		self.stop_reference_playback();
-		if let Some((start_ms, end_ms)) = word_span {
+		let norm = if let Some((start_ms, end_ms)) = word_span {
 			let sliced = slice_word_with_default_padding(&samples, sr, start_ms, end_ms)?;
-			self.audio.enqueue_playback_i16(&sliced.samples, sr.0);
+			self.audio.enqueue_replay_i16(&sliced.samples, sr.0)
 		} else {
-			self.audio.enqueue_playback_i16(&samples, sr.0);
-		}
+			self.audio.enqueue_replay_i16(&samples, sr.0)
+		};
+		self.inner.lock().unwrap().last_replay_normalization = Some(norm);
 		let _ = self.ui_tx.send(PipelineEvent::ReferencePlaybackChanged(true));
 		Ok(())
 	}
