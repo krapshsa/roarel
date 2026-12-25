@@ -1484,7 +1484,7 @@ pub fn sub_scenarios_for(category: ScenarioId) -> &'static [SubScenarioSpec] {
 		ScenarioId::Standup => STANDUP_SUBS,
 		ScenarioId::Debate => DEBATE_SUBS,
 		ScenarioId::Circumlocution => CIRCUMLOCUTION_SUBS,
-		ScenarioId::LeetCode => &[],
+		ScenarioId::LeetCode | ScenarioId::SystemDesign | ScenarioId::Custom => &[],
 	}
 }
 

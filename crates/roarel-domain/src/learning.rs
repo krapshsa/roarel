@@ -1,4 +1,8 @@
 use crate::config::UiLocale;
+use crate::interview_rubric::{
+	CUSTOM_ROLEPLAY_PRESETS, GeneratedCustomScenario, TechnicalInterviewKind,
+	build_custom_scenario_tag, fallback_custom_scenario, parse_custom_scenario_tag,
+};
 use crate::leetcode::{
 	LeetCodeInterviewStyle, ResolvedLeetCodeProblem, build_leetcode_interviewer_directive,
 	build_leetcode_scenario_tag, default_leetcode_problem, parse_leetcode_scenario_tag,
@@ -11,6 +15,11 @@ use crate::scenarios::{
 	SubScenarioSpec, build_sub_scenario_tag, default_sub_scenario, find_sub_scenario,
 	parse_sub_scenario_tag,
 };
+use crate::system_design::{
+	ResolvedSystemDesignProblem, SystemDesignLevel, build_system_design_directive,
+	build_system_design_scenario_tag, default_system_design_problem,
+	parse_system_design_scenario_tag,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -22,16 +31,20 @@ pub enum ScenarioId {
 	Debate,
 	Circumlocution,
 	LeetCode,
+	SystemDesign,
+	Custom,
 }
 
 impl ScenarioId {
-	pub const ALL: [ScenarioId; 6] = [
+	pub const ALL: [ScenarioId; 8] = [
 		Self::SmallTalk,
 		Self::Interview,
 		Self::Standup,
 		Self::Debate,
 		Self::Circumlocution,
 		Self::LeetCode,
+		Self::SystemDesign,
+		Self::Custom,
 	];
 
 	pub fn slug(self) -> &'static str {
@@ -42,6 +55,8 @@ impl ScenarioId {
 			Self::Debate => "debate",
 			Self::Circumlocution => "circumlocution",
 			Self::LeetCode => "leetcode",
+			Self::SystemDesign => "system_design",
+			Self::Custom => "custom",
 		}
 	}
 
@@ -53,11 +68,13 @@ impl ScenarioId {
 			Self::Debate => "Structured opinion sharing and respectful debate",
 			Self::Circumlocution => "Zero-L1 circumlocution and paraphrasing game (describe ideas without naming the exact word so the partner guesses it)",
 			Self::LeetCode => "LeetCode technical algorithm interview",
+			Self::SystemDesign => "System design architecture interview",
+			Self::Custom => "Custom freeform English roleplay",
 		}
 	}
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalizedText {
 	pub zh_tw: &'static str,
 	pub zh_cn: &'static str,
@@ -397,6 +414,108 @@ const LEETCODE_SPEC: ScenarioMissionSpec = ScenarioMissionSpec {
 	examples: LEETCODE_EXAMPLES,
 };
 
+const SYSTEM_DESIGN_EXAMPLES: &[WorkedExample] = &[
+	WorkedExample {
+		phrase: "read-heavy workload",
+		example_sentence: "Since this is a read-heavy workload, I'd put a write-through cache in front of the primary database.",
+		meaning: LocalizedText {
+			zh_tw: "讀多寫少的負載特性（決定快取與分片策略的關鍵說法）",
+			zh_cn: "读多写少的负载特性（决定缓存与分片策略的关键说法）",
+			en: "traffic dominated by reads over writes, guiding caching and replication",
+		},
+	},
+	WorkedExample {
+		phrase: "single point of failure",
+		example_sentence: "To avoid a single point of failure, we should replicate the coordinator across availability zones.",
+		meaning: LocalizedText {
+			zh_tw: "單點故障（系統高可用設計必提關鍵詞）",
+			zh_cn: "单点故障（系统高可用设计必提关键词）",
+			en: "a component whose failure would bring down the entire system",
+		},
+	},
+	WorkedExample {
+		phrase: "trade consistency for availability",
+		example_sentence: "For a social feed, we can trade consistency for availability so users still see updates during a partition.",
+		meaning: LocalizedText {
+			zh_tw: "以一致性換取高可用性（CAP 權衡最道地口說表達）",
+			zh_cn: "以一致性换取高可用性（CAP 权衡最地道口语表达）",
+			en: "accept eventual consistency to keep the service responsive under faults",
+		},
+	},
+];
+
+const SYSTEM_DESIGN_SPEC: ScenarioMissionSpec = ScenarioMissionSpec {
+	id: ScenarioId::SystemDesign,
+	title: LocalizedText {
+		zh_tw: "系統設計",
+		zh_cn: "系统设计",
+		en: "System Design",
+	},
+	subtitle: LocalizedText {
+		zh_tw: "從需求估算、高階架構、分片擴展到容錯權衡的英文白板面試",
+		zh_cn: "从需求估算、高层架构、分片扩展到容错权衡的英文白板面试",
+		en: "Lead an end-to-end architecture interview covering scale, APIs, sharding, and resilience",
+	},
+	mission_goal: LocalizedText {
+		zh_tw: "有條理地主導架構設計，量化估算流量、主動權衡一致性與擴展性",
+		zh_cn: "有条理地主导架构设计，量化估算流量、主动权衡一致性与扩展性",
+		en: "Drive the design proactively with clear scale estimates, architecture choices, and fault trade-offs",
+	},
+	starter_question: "Let's design a distributed rate limiter that protects our public APIs across multiple regions. Before drawing components, what functional and non-functional requirements would you clarify?",
+	examples: SYSTEM_DESIGN_EXAMPLES,
+};
+
+const CUSTOM_EXAMPLES: &[WorkedExample] = &[
+	WorkedExample {
+		phrase: "to make sure we're aligned",
+		example_sentence: "Just to make sure we're aligned, are we aiming to wrap this up by Friday?",
+		meaning: LocalizedText {
+			zh_tw: "為了確保我們共識一致（開啟重要對話最實用的確認句）",
+			zh_cn: "为了确保我们共识一致（开启重要对话最实用的确认句）",
+			en: "confirm shared understanding before moving forward",
+		},
+	},
+	WorkedExample {
+		phrase: "from my perspective",
+		example_sentence: "From my perspective, phasing the rollout cuts the risk without blowing the budget.",
+		meaning: LocalizedText {
+			zh_tw: "從我的角度來看（溫和提出立場的萬用起手式）",
+			zh_cn: "从我的角度来看（温和提出立场的万能起手式）",
+			en: "frame your viewpoint clearly and diplomatically",
+		},
+	},
+	WorkedExample {
+		phrase: "meet halfway",
+		example_sentence: "If we can't extend the deadline, maybe we can meet halfway and trim two secondary items.",
+		meaning: LocalizedText {
+			zh_tw: "各退一步、達成折衷共識",
+			zh_cn: "各退一步、达成折中共识",
+			en: "reach a practical compromise that works for both sides",
+		},
+	},
+];
+
+const CUSTOM_SPEC: ScenarioMissionSpec = ScenarioMissionSpec {
+	id: ScenarioId::Custom,
+	title: LocalizedText {
+		zh_tw: "自訂情境",
+		zh_cn: "自定义场景",
+		en: "Custom Roleplay",
+	},
+	subtitle: LocalizedText {
+		zh_tw: "一句話描述任何生活、職場或旅遊情境，即時生成專屬角色與片語",
+		zh_cn: "一句话描述任何生活、职场或旅行场景，即时生成专属角色与表达",
+		en: "Describe any situation in one line to generate a custom persona, opener, and target phrases",
+	},
+	mission_goal: LocalizedText {
+		zh_tw: "針對你真實即將面對的英文對話，提前演練立場表達與臨場應對",
+		zh_cn: "针对你真实即将面对的英文对话，提前演练立场表达与临场应对",
+		en: "Rehearse your exact upcoming real-world conversation with tailored phrasing and pushback",
+	},
+	starter_question: "Thanks for making time to talk today. Walk me through what you have in mind and what outcome you're hoping for.",
+	examples: CUSTOM_EXAMPLES,
+};
+
 pub fn scenario_spec(id: ScenarioId) -> &'static ScenarioMissionSpec {
 	match id {
 		ScenarioId::SmallTalk => &SMALL_TALK_SPEC,
@@ -405,6 +524,8 @@ pub fn scenario_spec(id: ScenarioId) -> &'static ScenarioMissionSpec {
 		ScenarioId::Debate => &DEBATE_SPEC,
 		ScenarioId::Circumlocution => &CIRCUMLOCUTION_SPEC,
 		ScenarioId::LeetCode => &LEETCODE_SPEC,
+		ScenarioId::SystemDesign => &SYSTEM_DESIGN_SPEC,
+		ScenarioId::Custom => &CUSTOM_SPEC,
 	}
 }
 
@@ -474,6 +595,9 @@ pub struct SessionMission {
 	pub sub_scenario_id: Option<&'static str>,
 	pub leetcode_problem: Option<ResolvedLeetCodeProblem>,
 	pub leetcode_style: LeetCodeInterviewStyle,
+	pub system_design_problem: Option<ResolvedSystemDesignProblem>,
+	pub system_design_level: SystemDesignLevel,
+	pub custom_scenario: Option<GeneratedCustomScenario>,
 	pub scenario_directive: Option<String>,
 	pub custom_title: Option<String>,
 	pub starter_question: String,
@@ -482,25 +606,11 @@ pub struct SessionMission {
 	pub targets: Vec<TargetPhrase>,
 }
 
-fn build_target_phrases(
-	examples: &[WorkedExample],
-	locale: UiLocale,
+fn append_due_review_targets(
+	targets: &mut Vec<TargetPhrase>,
+	seen: &mut HashSet<String>,
 	due_reviews: &[ReviewItem],
-) -> Vec<TargetPhrase> {
-	let mut seen = HashSet::new();
-	let mut targets = Vec::with_capacity(examples.len() + 2);
-
-	for ex in examples {
-		seen.insert(ex.phrase.to_ascii_lowercase());
-		targets.push(TargetPhrase {
-			phrase: ex.phrase.to_string(),
-			example_sentence: ex.example_sentence.to_string(),
-			hint: ex.meaning.get(locale).to_string(),
-			is_fsrs_review: false,
-			hit_turn_ids: Vec::new(),
-		});
-	}
-
+) {
 	let mut added_reviews = 0usize;
 	for item in due_reviews {
 		if added_reviews >= 2 {
@@ -526,7 +636,28 @@ fn build_target_phrases(
 		});
 		added_reviews += 1;
 	}
+}
 
+fn build_target_phrases(
+	examples: &[WorkedExample],
+	locale: UiLocale,
+	due_reviews: &[ReviewItem],
+) -> Vec<TargetPhrase> {
+	let mut seen = HashSet::new();
+	let mut targets = Vec::with_capacity(examples.len() + 2);
+
+	for ex in examples {
+		seen.insert(ex.phrase.to_ascii_lowercase());
+		targets.push(TargetPhrase {
+			phrase: ex.phrase.to_string(),
+			example_sentence: ex.example_sentence.to_string(),
+			hint: ex.meaning.get(locale).to_string(),
+			is_fsrs_review: false,
+			hit_turn_ids: Vec::new(),
+		});
+	}
+
+	append_due_review_targets(&mut targets, &mut seen, due_reviews);
 	targets
 }
 
@@ -546,6 +677,23 @@ impl SessionMission {
 				due_reviews,
 			);
 		}
+		if id == ScenarioId::SystemDesign {
+			return Self::for_system_design(
+				default_system_design_problem(),
+				SystemDesignLevel::default(),
+				locale,
+				target_turns,
+				due_reviews,
+			);
+		}
+		if id == ScenarioId::Custom {
+			let preset = CUSTOM_ROLEPLAY_PRESETS[0].get(locale);
+			return Self::for_custom_scenario(
+				fallback_custom_scenario(preset, locale),
+				target_turns,
+				due_reviews,
+			);
+		}
 		if let Some(sub) = default_sub_scenario(id) {
 			return Self::for_sub_scenario(sub, locale, target_turns, due_reviews);
 		}
@@ -555,6 +703,9 @@ impl SessionMission {
 			sub_scenario_id: None,
 			leetcode_problem: None,
 			leetcode_style: LeetCodeInterviewStyle::default(),
+			system_design_problem: None,
+			system_design_level: SystemDesignLevel::default(),
+			custom_scenario: None,
 			scenario_directive: None,
 			custom_title: None,
 			starter_question: spec.starter_question.to_string(),
@@ -575,6 +726,9 @@ impl SessionMission {
 			sub_scenario_id: Some(sub.id),
 			leetcode_problem: None,
 			leetcode_style: LeetCodeInterviewStyle::default(),
+			system_design_problem: None,
+			system_design_level: SystemDesignLevel::default(),
+			custom_scenario: None,
 			scenario_directive: Some(sub.interlocutor_role.to_string()),
 			custom_title: None,
 			starter_question: sub.starter_question.to_string(),
@@ -599,12 +753,82 @@ impl SessionMission {
 			sub_scenario_id: None,
 			leetcode_problem: Some(problem),
 			leetcode_style: style,
+			system_design_problem: None,
+			system_design_level: SystemDesignLevel::default(),
+			custom_scenario: None,
 			scenario_directive: Some(directive),
 			custom_title: None,
 			starter_question: starter,
 			target_turns: target_turns.max(1),
 			extra_turns_added: 0,
 			targets: build_target_phrases(examples, locale, due_reviews),
+		}
+	}
+
+	pub fn for_system_design(
+		problem: ResolvedSystemDesignProblem,
+		level: SystemDesignLevel,
+		locale: UiLocale,
+		target_turns: u8,
+		due_reviews: &[ReviewItem],
+	) -> Self {
+		let examples = problem.examples();
+		let directive = build_system_design_directive(&problem, level);
+		let starter = problem.starter_question.clone();
+		Self {
+			scenario_id: Some(ScenarioId::SystemDesign),
+			sub_scenario_id: None,
+			leetcode_problem: None,
+			leetcode_style: LeetCodeInterviewStyle::default(),
+			system_design_problem: Some(problem),
+			system_design_level: level,
+			custom_scenario: None,
+			scenario_directive: Some(directive),
+			custom_title: None,
+			starter_question: starter,
+			target_turns: target_turns.max(1),
+			extra_turns_added: 0,
+			targets: build_target_phrases(examples, locale, due_reviews),
+		}
+	}
+
+	pub fn for_custom_scenario(
+		generated: GeneratedCustomScenario,
+		target_turns: u8,
+		due_reviews: &[ReviewItem],
+	) -> Self {
+		let mut seen = HashSet::new();
+		let mut targets = Vec::with_capacity(generated.target_phrases.len() + 2);
+		for tp in &generated.target_phrases {
+			let phrase = tp.phrase.trim();
+			if phrase.is_empty() || !seen.insert(phrase.to_ascii_lowercase()) {
+				continue;
+			}
+			targets.push(TargetPhrase {
+				phrase: phrase.to_string(),
+				example_sentence: tp.example_sentence.clone(),
+				hint: tp.meaning.clone(),
+				is_fsrs_review: false,
+				hit_turn_ids: Vec::new(),
+			});
+		}
+		append_due_review_targets(&mut targets, &mut seen, due_reviews);
+		let directive = generated.interlocutor_role.clone();
+		let starter = generated.starter_question.clone();
+		Self {
+			scenario_id: Some(ScenarioId::Custom),
+			sub_scenario_id: None,
+			leetcode_problem: None,
+			leetcode_style: LeetCodeInterviewStyle::default(),
+			system_design_problem: None,
+			system_design_level: SystemDesignLevel::default(),
+			custom_scenario: Some(generated),
+			scenario_directive: Some(directive),
+			custom_title: None,
+			starter_question: starter,
+			target_turns: target_turns.max(1),
+			extra_turns_added: 0,
+			targets,
 		}
 	}
 
@@ -616,6 +840,16 @@ impl SessionMission {
 	) -> Self {
 		if let Some((problem, style)) = parse_leetcode_scenario_tag(scenario_str) {
 			return Self::for_leetcode(problem, style, locale, target_turns, due_reviews);
+		}
+		if let Some((problem, level)) = parse_system_design_scenario_tag(scenario_str) {
+			return Self::for_system_design(problem, level, locale, target_turns, due_reviews);
+		}
+		if let Some(title) = parse_custom_scenario_tag(scenario_str) {
+			return Self::for_custom_scenario(
+				fallback_custom_scenario(title, locale),
+				target_turns,
+				due_reviews,
+			);
 		}
 		if let Some(sub) = parse_sub_scenario_tag(scenario_str) {
 			return Self::for_sub_scenario(sub, locale, target_turns, due_reviews);
@@ -654,6 +888,9 @@ impl SessionMission {
 			sub_scenario_id: None,
 			leetcode_problem: None,
 			leetcode_style: LeetCodeInterviewStyle::default(),
+			system_design_problem: None,
+			system_design_level: SystemDesignLevel::default(),
+			custom_scenario: None,
 			scenario_directive: None,
 			custom_title: Some(card.title.clone()),
 			starter_question: card.discussion_prompt.clone(),
@@ -669,13 +906,27 @@ impl SessionMission {
 		find_sub_scenario(cat, sub_id)
 	}
 
+	pub fn technical_interview_kind(&self) -> Option<TechnicalInterviewKind> {
+		match self.scenario_id {
+			Some(ScenarioId::LeetCode) => Some(TechnicalInterviewKind::LeetCode),
+			Some(ScenarioId::SystemDesign) => Some(TechnicalInterviewKind::SystemDesign),
+			_ => None,
+		}
+	}
+
 	pub fn is_technical_interview(&self) -> bool {
-		self.scenario_id == Some(ScenarioId::LeetCode)
+		self.technical_interview_kind().is_some()
 	}
 
 	pub fn scenario_storage_tag(&self) -> String {
 		if let Some(problem) = &self.leetcode_problem {
 			return build_leetcode_scenario_tag(problem, self.leetcode_style);
+		}
+		if let Some(problem) = &self.system_design_problem {
+			return build_system_design_scenario_tag(problem, self.system_design_level);
+		}
+		if let Some(custom) = &self.custom_scenario {
+			return build_custom_scenario_tag(&custom.title);
 		}
 		if let Some(sub) = self.active_sub_scenario() {
 			return build_sub_scenario_tag(sub);
@@ -703,8 +954,12 @@ impl SessionMission {
 	pub fn relocalize_hints(&mut self, locale: UiLocale) {
 		let examples: Option<&[WorkedExample]> = if let Some(problem) = &self.leetcode_problem {
 			Some(problem.examples())
+		} else if let Some(problem) = &self.system_design_problem {
+			Some(problem.examples())
 		} else if let Some(sub) = self.active_sub_scenario() {
 			Some(sub.examples)
+		} else if self.custom_scenario.is_some() {
+			None
 		} else {
 			self.scenario_id.map(|id| scenario_spec(id).examples)
 		};

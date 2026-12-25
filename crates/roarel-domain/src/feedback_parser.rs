@@ -186,6 +186,16 @@ fn remove_trailing_commas(json: &str) -> String {
 	out
 }
 
+pub(crate) fn extract_repaired_json(raw: &str) -> Result<String, &'static str> {
+	let cleaned = strip_think_blocks(raw);
+	let candidate = match extract_balanced_json_object(&cleaned) {
+		ExtractOutcome::Found(s) => s,
+		ExtractOutcome::Truncated => return Err("truncated JSON object in LLM output"),
+		ExtractOutcome::NotFound => return Err("no JSON object found in LLM output"),
+	};
+	Ok(remove_trailing_commas(candidate))
+}
+
 pub fn parse_coach_llm_output(raw: &str) -> Result<CoachLlmPayload, CoachParseError> {
 	let cleaned = strip_think_blocks(raw);
 	let candidate = match extract_balanced_json_object(&cleaned) {

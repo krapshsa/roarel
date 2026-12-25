@@ -1,9 +1,11 @@
 use chrono::{DateTime, Local, NaiveDate};
 use roarel_domain::config::UiLocale;
+use roarel_domain::interview_rubric::parse_custom_scenario_tag;
 use roarel_domain::learning::{ScenarioId, scenario_spec};
 use roarel_domain::leetcode::parse_leetcode_scenario_tag;
 use roarel_domain::models::{SessionId, SessionSummary};
 use roarel_domain::scenarios::parse_sub_scenario_tag;
+use roarel_domain::system_design::parse_system_design_scenario_tag;
 
 const MAX_TITLE_CHARS: usize = 40;
 
@@ -26,6 +28,12 @@ pub struct SessionRowView {
 pub fn infer_scenario_id(desc: &str) -> ScenarioId {
 	if parse_leetcode_scenario_tag(desc).is_some() {
 		return ScenarioId::LeetCode;
+	}
+	if parse_system_design_scenario_tag(desc).is_some() {
+		return ScenarioId::SystemDesign;
+	}
+	if parse_custom_scenario_tag(desc).is_some() {
+		return ScenarioId::Custom;
 	}
 	if let Some(sub) = parse_sub_scenario_tag(desc) {
 		return sub.category;
@@ -90,6 +98,18 @@ pub fn format_session_row(
 
 	let scenario_label = if let Some((problem, _)) = parse_leetcode_scenario_tag(&summary.scenario) {
 		format!("LeetCode · {}", problem.display_label())
+	} else if let Some((problem, _)) = parse_system_design_scenario_tag(&summary.scenario) {
+		format!(
+			"{} · {}",
+			scenario_spec(ScenarioId::SystemDesign).title.get(locale),
+			problem.display_label()
+		)
+	} else if let Some(title) = parse_custom_scenario_tag(&summary.scenario) {
+		format!(
+			"{} · {}",
+			scenario_spec(ScenarioId::Custom).title.get(locale),
+			title
+		)
 	} else if let Some(sub) = parse_sub_scenario_tag(&summary.scenario) {
 		format!(
 			"{} · {}",
@@ -223,6 +243,18 @@ mod tests {
 			ScenarioId::LeetCode
 		);
 		assert_eq!(
+			infer_scenario_id("[sysdesign:url_shortener|senior] System Design: URL Shortener (TinyURL)"),
+			ScenarioId::SystemDesign
+		);
+		assert_eq!(
+			infer_scenario_id("[sysdesign:custom|staff] System Design: Distributed Inference Gateway"),
+			ScenarioId::SystemDesign
+		);
+		assert_eq!(
+			infer_scenario_id("[custom] Airport Rebooking"),
+			ScenarioId::Custom
+		);
+		assert_eq!(
 			infer_scenario_id("[small_talk:lunch_food_spot] Lunch & Food Spots"),
 			ScenarioId::SmallTalk
 		);
@@ -230,11 +262,11 @@ mod tests {
 			infer_scenario_id("[interview:prod_outage] Production Outage"),
 			ScenarioId::Interview
 		);
-		assert_eq!(infer_scenario_id("custom unknown topic"), ScenarioId::SmallTalk);
+		assert_eq!(infer_scenario_id("unrecognized mystery topic"), ScenarioId::SmallTalk);
 	}
 
 	#[test]
-	fn format_session_row_formats_leetcode_and_sub_scenario_badges() {
+	fn format_session_row_formats_leetcode_system_design_custom_and_sub_scenario_badges() {
 		let curated_lc = make_summary(
 			1_000,
 			"[leetcode:146|standard] LeetCode #146 LRU Cache",
@@ -254,6 +286,52 @@ mod tests {
 		assert_eq!(
 			custom_row.scenario_label,
 			"LeetCode · #560 Subarray Sum Equals K"
+		);
+
+		let curated_sd = make_summary(
+			1_000,
+			"[sysdesign:url_shortener|senior] System Design: URL Shortener (TinyURL)",
+			"Let's estimate read QPS and 5-year storage first.",
+			2,
+		);
+		let sd_en = format_session_row(&curated_sd, UiLocale::En, "New chat", "Warmup");
+		assert_eq!(
+			sd_en.scenario_label,
+			format!(
+				"{} · URL Shortener (TinyURL)",
+				scenario_spec(ScenarioId::SystemDesign).title.get(UiLocale::En)
+			)
+		);
+		let sd_tw = format_session_row(&curated_sd, UiLocale::ZhTw, "新對話", "熱身素材");
+		assert_eq!(
+			sd_tw.scenario_label,
+			format!(
+				"{} · URL Shortener (TinyURL)",
+				scenario_spec(ScenarioId::SystemDesign).title.get(UiLocale::ZhTw)
+			)
+		);
+
+		let custom_scene = make_summary(
+			1_000,
+			"[custom] Overseas Client Pricing Negotiation",
+			"Let me walk you through the phase-one milestones.",
+			3,
+		);
+		let custom_en = format_session_row(&custom_scene, UiLocale::En, "New chat", "Warmup");
+		assert_eq!(
+			custom_en.scenario_label,
+			format!(
+				"{} · Overseas Client Pricing Negotiation",
+				scenario_spec(ScenarioId::Custom).title.get(UiLocale::En)
+			)
+		);
+		let custom_tw = format_session_row(&custom_scene, UiLocale::ZhTw, "新對話", "熱身素材");
+		assert_eq!(
+			custom_tw.scenario_label,
+			format!(
+				"{} · Overseas Client Pricing Negotiation",
+				scenario_spec(ScenarioId::Custom).title.get(UiLocale::ZhTw)
+			)
 		);
 
 		let sub_scene = make_summary(

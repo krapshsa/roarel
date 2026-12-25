@@ -17,12 +17,17 @@ use roarel_pipeline::pipeline::{
 use roarel_pipeline::sidebar::{self, TimeBucket};
 use roarel_domain::articulation::{WordArticulationPlan, lookup_articulation_for_accent};
 use roarel_domain::config::{TargetAccent, TurnModeConfig, UiLocale};
+use roarel_domain::curveballs::{CurveballSpec, pick_curveball, should_auto_trigger_curveball};
 use roarel_domain::diff::{DiffOp, diff_words};
 use roarel_domain::drills::{build_backchain_steps, lookup_minimal_pairs_for_arpabet};
 use roarel_domain::fluency_sprint::{
 	SPRINT_TOPICS, SprintPreset, SprintRoundResult, compute_sprint_progression,
 };
 use roarel_domain::fsrs::{FsrsRating, review_item_focus_words, review_item_speakable_text};
+use roarel_domain::interview_rubric::{
+	CUSTOM_ROLEPLAY_PRESETS, GeneratedCustomScenario, InterviewDebrief, TechnicalInterviewKind,
+	build_custom_scenario_tag, evaluate_technical_interview, fallback_custom_scenario,
+};
 use roarel_domain::learning::{
 	LearningStageEvent, ScenarioId, SessionMission, TurnLearningStage, advance_stage,
 	build_session_summary, scenario_spec,
@@ -40,6 +45,11 @@ use roarel_domain::prosody::ShadowingOverlay;
 use roarel_domain::scenarios::{
 	SubScenarioSpec, build_sub_scenario_tag, default_sub_scenario, find_sub_scenario,
 	next_random_sub_scenario, sub_scenarios_for,
+};
+use roarel_domain::system_design::{
+	CURATED_SYSTEM_DESIGN_PROBLEMS, ResolvedSystemDesignProblem, SYSTEM_DESIGN_INTERVIEW_STAGES,
+	SystemDesignLevel, build_system_design_scenario_tag, default_system_design_problem,
+	pick_random_system_design, resolve_system_design_input, system_design_from_spec,
 };
 use roarel_domain::turn_fsm::TurnState;
 use roarel_providers::assets::{
@@ -397,6 +407,22 @@ pub struct SpeakingCoachView {
 	leetcode_problem: ResolvedLeetCodeProblem,
 	leetcode_style: LeetCodeInterviewStyle,
 	leetcode_difficulty_filter: Option<LeetCodeDifficulty>,
+	sysdesign_input: TextInputState,
+	sysdesign_input_focus: FocusHandle,
+	sysdesign_problem: ResolvedSystemDesignProblem,
+	sysdesign_level: SystemDesignLevel,
+	custom_prompt_input: TextInputState,
+	custom_prompt_focus: FocusHandle,
+	custom_scenario_generating: bool,
+	curveballs_enabled: bool,
+	active_curveball: Option<&'static CurveballSpec>,
+	used_curveball_ids: Vec<&'static str>,
+	auto_curveball_triggered: bool,
+	scratchpad_open: bool,
+	scratchpad_input: TextInputState,
+	scratchpad_focus: FocusHandle,
+	interview_debrief: Option<InterviewDebrief>,
+	debrief_generating: bool,
 	shuffle_counter: u64,
 	mission: SessionMission,
 	turns: Vec<TurnRecord>,
@@ -485,6 +511,11 @@ impl SpeakingCoachView {
 			.clone()
 			.unwrap_or_else(default_leetcode_problem);
 		let leetcode_style = mission.leetcode_style;
+		let sysdesign_problem = mission
+			.system_design_problem
+			.clone()
+			.unwrap_or_else(default_system_design_problem);
+		let sysdesign_level = mission.system_design_level;
 		for turn in &turns {
 			if turn.role == TurnRole::User {
 				mission.record_utterance(turn.turn_id, &turn.fast_transcript);
@@ -494,7 +525,7 @@ impl SpeakingCoachView {
 			mission.effective_target_turns(),
 			mission.targets.iter().map(|t| t.phrase.clone()).collect(),
 			mission.scenario_directive.clone(),
-			mission.is_technical_interview(),
+			mission.technical_interview_kind(),
 		);
 
 		let mut cards_by_turn = HashMap::new();
@@ -528,6 +559,9 @@ impl SpeakingCoachView {
 		let root_focus = cx.focus_handle();
 		let composer_focus = cx.focus_handle();
 		let leetcode_input_focus = cx.focus_handle();
+		let sysdesign_input_focus = cx.focus_handle();
+		let custom_prompt_focus = cx.focus_handle();
+		let scratchpad_focus = cx.focus_handle();
 		window.focus(&root_focus, cx);
 
 		let (update_tx, update_rx) = mpsc::channel();
@@ -596,6 +630,22 @@ impl SpeakingCoachView {
 			leetcode_problem,
 			leetcode_style,
 			leetcode_difficulty_filter: None,
+			sysdesign_input: TextInputState::new(),
+			sysdesign_input_focus,
+			sysdesign_problem,
+			sysdesign_level,
+			custom_prompt_input: TextInputState::new(),
+			custom_prompt_focus,
+			custom_scenario_generating: false,
+			curveballs_enabled: true,
+			active_curveball: None,
+			used_curveball_ids: Vec::new(),
+			auto_curveball_triggered: false,
+			scratchpad_open: false,
+			scratchpad_input: TextInputState::new(),
+			scratchpad_focus,
+			interview_debrief: None,
+			debrief_generating: false,
 			shuffle_counter: 0,
 			mission,
 			turns,
@@ -722,6 +772,20 @@ impl SpeakingCoachView {
 			SharedString::from(custom.clone())
 		} else if let Some(problem) = &self.mission.leetcode_problem {
 			SharedString::from(format!("LeetCode · {}", problem.display_label()))
+		} else if let Some(problem) = &self.mission.system_design_problem {
+			SharedString::from(format!(
+				"{} · {}",
+				scenario_spec(ScenarioId::SystemDesign)
+					.title
+					.get(self.locale()),
+				problem.display_label()
+			))
+		} else if let Some(custom) = &self.mission.custom_scenario {
+			SharedString::from(format!(
+				"{} · {}",
+				scenario_spec(ScenarioId::Custom).title.get(self.locale()),
+				custom.title
+			))
 		} else if let Some(sub) = self.mission.active_sub_scenario() {
 			SharedString::from(format!(
 				"{} · {}",
@@ -743,7 +807,7 @@ impl SpeakingCoachView {
 				.map(|t| t.phrase.clone())
 				.collect(),
 			self.mission.scenario_directive.clone(),
-			self.mission.is_technical_interview(),
+			self.mission.technical_interview_kind(),
 		);
 	}
 
@@ -1102,6 +1166,14 @@ impl SpeakingCoachView {
 		self.practice_dock = None;
 		self.show_targets_shelf = false;
 		self.auto_summary_shown_for_target = 0;
+		self.active_curveball = None;
+		self.used_curveball_ids.clear();
+		self.auto_curveball_triggered = false;
+		self.scratchpad_input.clear();
+		self.scratchpad_open = false;
+		self.interview_debrief = None;
+		self.debrief_generating = false;
+		self.orchestrator.set_active_curveball(None);
 		self.turn_state = TurnState::Idle;
 		self.audio_owner = AudioPlaybackOwner::None;
 		self.avatar_animator = AvatarAnimator::new();
@@ -1115,6 +1187,29 @@ impl SpeakingCoachView {
 				self.leetcode_problem.clone(),
 				self.leetcode_style,
 				self.settings.ui_locale,
+				self.settings.mission_target_turns,
+				&due_reviews,
+			);
+		} else if self.scenario_id == ScenarioId::SystemDesign {
+			self.mission = SessionMission::for_system_design(
+				self.sysdesign_problem.clone(),
+				self.sysdesign_level,
+				self.settings.ui_locale,
+				self.settings.mission_target_turns,
+				&due_reviews,
+			);
+		} else if self.scenario_id == ScenarioId::Custom {
+			let generated = self.mission.custom_scenario.clone().unwrap_or_else(|| {
+				let prompt = self.custom_prompt_input.text().trim();
+				let seed = if prompt.is_empty() {
+					CUSTOM_ROLEPLAY_PRESETS[0].get(self.settings.ui_locale)
+				} else {
+					prompt
+				};
+				fallback_custom_scenario(seed, self.settings.ui_locale)
+			});
+			self.mission = SessionMission::for_custom_scenario(
+				generated,
 				self.settings.mission_target_turns,
 				&due_reviews,
 			);
@@ -1153,7 +1248,10 @@ impl SpeakingCoachView {
 			&due_reviews,
 		);
 		self.scenario_id = mission.scenario_id.unwrap_or(ScenarioId::SmallTalk);
-		if self.scenario_id != ScenarioId::LeetCode {
+		if !matches!(
+			self.scenario_id,
+			ScenarioId::LeetCode | ScenarioId::SystemDesign | ScenarioId::Custom
+		) {
 			self.sub_scenario_id = mission
 				.sub_scenario_id
 				.or_else(|| default_sub_scenario(self.scenario_id).map(|s| s.id));
@@ -1161,6 +1259,10 @@ impl SpeakingCoachView {
 		if let Some(problem) = &mission.leetcode_problem {
 			self.leetcode_problem = problem.clone();
 			self.leetcode_style = mission.leetcode_style;
+		}
+		if let Some(problem) = &mission.system_design_problem {
+			self.sysdesign_problem = problem.clone();
+			self.sysdesign_level = mission.system_design_level;
 		}
 		for turn in &self.turns {
 			if turn.role == TurnRole::User {
@@ -1173,7 +1275,10 @@ impl SpeakingCoachView {
 
 	fn select_scenario(&mut self, id: ScenarioId, cx: &mut Context<Self>) {
 		self.scenario_id = id;
-		if id != ScenarioId::LeetCode {
+		if !matches!(
+			id,
+			ScenarioId::LeetCode | ScenarioId::SystemDesign | ScenarioId::Custom
+		) {
 			self.sub_scenario_id = self
 				.sub_scenario_id
 				.and_then(|sid| find_sub_scenario(id, sid))
@@ -1185,6 +1290,14 @@ impl SpeakingCoachView {
 		} else {
 			let tag = if id == ScenarioId::LeetCode {
 				build_leetcode_scenario_tag(&self.leetcode_problem, self.leetcode_style)
+			} else if id == ScenarioId::SystemDesign {
+				build_system_design_scenario_tag(&self.sysdesign_problem, self.sysdesign_level)
+			} else if id == ScenarioId::Custom {
+				self.mission
+					.custom_scenario
+					.as_ref()
+					.map(|c| build_custom_scenario_tag(&c.title))
+					.unwrap_or_else(|| id.english_prompt_desc().to_string())
 			} else if let Some(sub) = self
 				.sub_scenario_id
 				.and_then(|sid| find_sub_scenario(id, sid))
@@ -1198,6 +1311,8 @@ impl SpeakingCoachView {
 		self.refresh_sessions_list();
 		self.status_banner = SharedString::from(if id == ScenarioId::LeetCode {
 			i18n::fmt_leetcode_status(self.locale(), &self.leetcode_problem.display_label())
+		} else if id == ScenarioId::SystemDesign {
+			i18n::fmt_sysdesign_status(self.locale(), &self.sysdesign_problem.display_label())
 		} else {
 			let title = scenario_spec(id).title.get(self.locale());
 			i18n::fmt_scenario_status(self.locale(), title)
@@ -1290,6 +1405,163 @@ impl SpeakingCoachView {
 		cx: &mut Context<Self>,
 	) {
 		self.leetcode_difficulty_filter = filter;
+		cx.notify();
+	}
+
+	fn apply_sysdesign_problem(
+		&mut self,
+		problem: ResolvedSystemDesignProblem,
+		sync_input_text: bool,
+		cx: &mut Context<Self>,
+	) {
+		self.scenario_id = ScenarioId::SystemDesign;
+		if sync_input_text {
+			self.sysdesign_input.clear();
+			self.sysdesign_input.insert_str(&problem.display_label());
+		}
+		self.sysdesign_problem = problem;
+		if self.turns.is_empty() {
+			self.rebuild_scenario_mission();
+		} else {
+			self.orchestrator
+				.set_scenario(build_system_design_scenario_tag(
+					&self.sysdesign_problem,
+					self.sysdesign_level,
+				));
+		}
+		self.refresh_sessions_list();
+		self.status_banner = SharedString::from(i18n::fmt_sysdesign_status(
+			self.locale(),
+			&self.sysdesign_problem.display_label(),
+		));
+		cx.notify();
+	}
+
+	fn apply_sysdesign_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		let problem = resolve_system_design_input(self.sysdesign_input.text());
+		self.apply_sysdesign_problem(problem, false, cx);
+		window.focus(&self.root_focus, cx);
+	}
+
+	fn pick_random_sysdesign(&mut self, cx: &mut Context<Self>) {
+		let seed = self.next_shuffle_seed();
+		let (idx, spec) = pick_random_system_design(self.sysdesign_problem.id, seed);
+		let problem = system_design_from_spec(spec, idx);
+		self.apply_sysdesign_problem(problem, true, cx);
+	}
+
+	fn set_sysdesign_level(&mut self, level: SystemDesignLevel, cx: &mut Context<Self>) {
+		self.sysdesign_level = level;
+		if self.scenario_id == ScenarioId::SystemDesign && self.turns.is_empty() {
+			self.rebuild_scenario_mission();
+		}
+		cx.notify();
+	}
+
+	fn apply_custom_scenario_preset(&mut self, preset: &str, cx: &mut Context<Self>) {
+		self.scenario_id = ScenarioId::Custom;
+		self.custom_prompt_input.clear();
+		self.custom_prompt_input.insert_str(preset);
+		if self.turns.is_empty() {
+			let due_reviews = self.orchestrator.list_due_review_items(6);
+			let generated = fallback_custom_scenario(preset, self.settings.ui_locale);
+			self.mission = SessionMission::for_custom_scenario(
+				generated,
+				self.settings.mission_target_turns,
+				&due_reviews,
+			);
+			self.orchestrator
+				.set_scenario(self.mission.scenario_storage_tag());
+			self.sync_mission_context();
+			self.refresh_sessions_list();
+		}
+		cx.notify();
+	}
+
+	fn trigger_generate_custom_scenario(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		if self.custom_scenario_generating {
+			return;
+		}
+		let trimmed = self.custom_prompt_input.text().trim().to_string();
+		let prompt = if trimmed.is_empty() {
+			let fallback = CUSTOM_ROLEPLAY_PRESETS[0].get(self.locale()).to_string();
+			self.custom_prompt_input.clear();
+			self.custom_prompt_input.insert_str(&fallback);
+			fallback
+		} else {
+			trimmed
+		};
+		self.scenario_id = ScenarioId::Custom;
+		self.custom_scenario_generating = true;
+		self.orchestrator.generate_custom_scenario(prompt);
+		self.status_banner = SharedString::from(self.strings().custom_roleplay_generating_btn);
+		window.focus(&self.root_focus, cx);
+		cx.notify();
+	}
+
+	fn apply_generated_custom_scenario(&mut self, generated: GeneratedCustomScenario) {
+		self.custom_scenario_generating = false;
+		let title = generated.title.clone();
+		if self.turns.is_empty() {
+			self.scenario_id = ScenarioId::Custom;
+			let due_reviews = self.orchestrator.list_due_review_items(6);
+			self.mission = SessionMission::for_custom_scenario(
+				generated,
+				self.settings.mission_target_turns,
+				&due_reviews,
+			);
+			self.orchestrator
+				.set_scenario(self.mission.scenario_storage_tag());
+			self.sync_mission_context();
+			self.refresh_sessions_list();
+		}
+		self.status_banner = SharedString::from(i18n::fmt_scenario_status(self.locale(), &title));
+	}
+
+	fn toggle_curveballs_enabled(&mut self, cx: &mut Context<Self>) {
+		self.curveballs_enabled = !self.curveballs_enabled;
+		if !self.curveballs_enabled && self.turns.is_empty() {
+			self.active_curveball = None;
+			self.orchestrator.set_active_curveball(None);
+		}
+		cx.notify();
+	}
+
+	fn arm_curveball(&mut self, is_auto: bool) {
+		let category = self.mission.scenario_id.unwrap_or(self.scenario_id);
+		let seed = self.next_shuffle_seed();
+		let spec = pick_curveball(category, &self.used_curveball_ids, seed);
+		if !self.used_curveball_ids.contains(&spec.id) {
+			self.used_curveball_ids.push(spec.id);
+		}
+		self.active_curveball = Some(spec);
+		if is_auto {
+			self.auto_curveball_triggered = true;
+		}
+		self.orchestrator
+			.set_active_curveball(Some(spec.prompt_injection.to_string()));
+		self.status_banner = SharedString::from(i18n::fmt_curveball_triggered(
+			self.locale(),
+			spec.title.get(self.locale()),
+		));
+	}
+
+	fn trigger_curveball(&mut self, is_auto: bool, cx: &mut Context<Self>) {
+		self.arm_curveball(is_auto);
+		cx.notify();
+	}
+
+	fn trigger_interview_debrief(&mut self, kind: TechnicalInterviewKind, cx: &mut Context<Self>) {
+		if self.debrief_generating || self.user_turn_count() == 0 {
+			return;
+		}
+		self.debrief_generating = true;
+		self.orchestrator.generate_interview_debrief(
+			kind,
+			self.mission_title().to_string(),
+			self.scratchpad_input.text().to_string(),
+		);
+		self.status_banner = SharedString::from(self.strings().debrief_generating_btn);
 		cx.notify();
 	}
 
@@ -1469,6 +1741,14 @@ impl SpeakingCoachView {
 						);
 					}
 					self.turns.push(turn);
+					if self.curveballs_enabled
+						&& should_auto_trigger_curveball(
+							self.user_turn_count(),
+							self.mission.effective_target_turns(),
+							self.auto_curveball_triggered,
+						) {
+						self.arm_curveball(true);
+					}
 					self.chat_scroll_ctrl.request_force_bottom();
 					self.refresh_sessions_list();
 				}
@@ -1617,6 +1897,13 @@ impl SpeakingCoachView {
 				}
 				PipelineEvent::MaterialsUpdated(list) => {
 					self.materials = list;
+				}
+				PipelineEvent::CustomScenarioGenerated(generated) => {
+					self.apply_generated_custom_scenario(*generated);
+				}
+				PipelineEvent::InterviewDebriefReady(debrief) => {
+					self.debrief_generating = false;
+					self.interview_debrief = Some(*debrief);
 				}
 				PipelineEvent::ReferencePlaybackChanged(playing) => {
 					self.is_demo_playing = playing;
@@ -2212,6 +2499,14 @@ impl SpeakingCoachView {
 		}
 	}
 
+	fn any_text_input_focused(&self, window: &Window) -> bool {
+		self.composer_focus.is_focused(window)
+			|| self.leetcode_input_focus.is_focused(window)
+			|| self.sysdesign_input_focus.is_focused(window)
+			|| self.custom_prompt_focus.is_focused(window)
+			|| self.scratchpad_focus.is_focused(window)
+	}
+
 	fn on_root_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
 		let key = ev.keystroke.key.as_str();
 		let mods = ev.keystroke.modifiers;
@@ -2279,9 +2574,7 @@ impl SpeakingCoachView {
 				self.stop_demo_playback(cx);
 				return;
 			}
-			if self.composer_focus.is_focused(window)
-				|| self.leetcode_input_focus.is_focused(window)
-			{
+			if self.any_text_input_focused(window) {
 				window.focus(&self.root_focus, cx);
 				cx.notify();
 				return;
@@ -2350,6 +2643,40 @@ impl SpeakingCoachView {
 			return;
 		}
 
+		if self.sysdesign_input_focus.is_focused(window) {
+			if key == "enter" {
+				self.apply_sysdesign_input(window, cx);
+				return;
+			}
+			if Self::handle_text_input_key(&mut self.sysdesign_input, ev, cx) {
+				cx.notify();
+			}
+			return;
+		}
+
+		if self.custom_prompt_focus.is_focused(window) {
+			if key == "enter" {
+				self.trigger_generate_custom_scenario(window, cx);
+				return;
+			}
+			if Self::handle_text_input_key(&mut self.custom_prompt_input, ev, cx) {
+				cx.notify();
+			}
+			return;
+		}
+
+		if self.scratchpad_focus.is_focused(window) {
+			if key == "enter" {
+				self.scratchpad_input.insert_str("\n");
+				cx.notify();
+				return;
+			}
+			if Self::handle_text_input_key(&mut self.scratchpad_input, ev, cx) {
+				cx.notify();
+			}
+			return;
+		}
+
 		if ev.is_held {
 			return;
 		}
@@ -2373,8 +2700,7 @@ impl SpeakingCoachView {
 		}
 		if self.active_modal.is_some()
 			|| self.active_page != ActivePage::Chat
-			|| self.composer_focus.is_focused(window)
-			|| self.leetcode_input_focus.is_focused(window)
+			|| self.any_text_input_focused(window)
 		{
 			return;
 		}
@@ -4051,6 +4377,28 @@ impl SpeakingCoachView {
 			));
 		}
 
+		if self.mission.is_technical_interview() {
+			left_actions = left_actions.child(action_button(
+				"btn-composer-scratchpad",
+				s.scratchpad_toggle_btn,
+				if self.scratchpad_open {
+					ButtonVariant::Tonal
+				} else {
+					ButtonVariant::Subtle
+				},
+				true,
+				cx.listener(|view, _, window, cx| {
+					view.scratchpad_open = !view.scratchpad_open;
+					if view.scratchpad_open {
+						window.focus(&view.scratchpad_focus, cx);
+					} else {
+						window.focus(&view.root_focus, cx);
+					}
+					cx.notify();
+				}),
+			));
+		}
+
 		div()
 			.w_full()
 			.min_w(px(0.0))
@@ -4521,12 +4869,586 @@ impl SpeakingCoachView {
 			.into_any_element()
 	}
 
+	fn render_sysdesign_studio(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+		let locale = self.locale();
+		let s = self.strings();
+		let is_focused = self.sysdesign_input_focus.is_focused(window);
+		let is_empty = self.sysdesign_input.is_empty();
+		let active_problem = self
+			.mission
+			.system_design_problem
+			.as_ref()
+			.unwrap_or(&self.sysdesign_problem);
+
+		let input_display: AnyElement = if is_empty && !is_focused {
+			div()
+				.flex_1()
+				.min_w(px(0.0))
+				.text_sm()
+				.line_height(relative(1.5))
+				.text_color(theme::text_muted())
+				.child(s.sysdesign_input_placeholder)
+				.into_any_element()
+		} else {
+			let before = self.sysdesign_input.before_cursor().to_string();
+			let after = self.sysdesign_input.after_cursor().to_string();
+			let mut line = div()
+				.flex_1()
+				.min_w(px(0.0))
+				.flex()
+				.flex_wrap()
+				.items_center()
+				.text_sm()
+				.line_height(relative(1.5))
+				.text_color(theme::text_primary());
+			if !before.is_empty() {
+				line = line.child(before);
+			}
+			if is_focused {
+				line = line.child(
+					div()
+						.w(px(2.0))
+						.h(px(16.0))
+						.mx(px(1.0))
+						.bg(theme::primary()),
+				);
+			}
+			if !after.is_empty() {
+				line = line.child(after);
+			} else if is_empty && is_focused {
+				line = line.child(
+					div()
+						.text_sm()
+						.text_color(theme::text_muted())
+						.child(s.sysdesign_input_placeholder),
+				);
+			}
+			line.into_any_element()
+		};
+
+		let mut input_box = div()
+			.id("sysdesign-problem-input")
+			.track_focus(&self.sysdesign_input_focus)
+			.flex_1()
+			.min_w(px(220.0))
+			.min_h(px(36.0))
+			.px_3()
+			.py(px(6.0))
+			.rounded_lg()
+			.bg(theme::bg_card())
+			.border_1()
+			.border_color(if is_focused {
+				theme::border_focus()
+			} else {
+				theme::border_default()
+			})
+			.cursor_text()
+			.flex()
+			.items_center()
+			.justify_between()
+			.gap_2()
+			.on_mouse_down(
+				MouseButton::Left,
+				cx.listener(|view, _, window, cx| {
+					window.focus(&view.sysdesign_input_focus, cx);
+					cx.notify();
+				}),
+			)
+			.child(input_display);
+
+		if !is_empty {
+			input_box = input_box.child(
+				div()
+					.id("sysdesign-input-clear")
+					.px(px(6.0))
+					.py(px(2.0))
+					.rounded_md()
+					.text_xs()
+					.text_color(theme::text_muted())
+					.cursor_pointer()
+					.hover(|st| st.bg(theme::bg_hover()).text_color(theme::text_primary()))
+					.on_mouse_down(MouseButton::Left, |_, _, cx| {
+						cx.stop_propagation();
+					})
+					.on_click(cx.listener(|view, _, window, cx| {
+						cx.stop_propagation();
+						view.sysdesign_input.clear();
+						window.focus(&view.sysdesign_input_focus, cx);
+						cx.notify();
+					}))
+					.child("×"),
+			);
+		}
+
+		let input_section = div()
+			.w_full()
+			.min_w(px(0.0))
+			.flex()
+			.flex_col()
+			.gap(px(6.0))
+			.child(section_label(s.sysdesign_input_label))
+			.child(
+				div()
+					.w_full()
+					.min_w(px(0.0))
+					.flex()
+					.flex_wrap()
+					.items_center()
+					.gap_2()
+					.child(input_box)
+					.child(action_button(
+						"btn-sysdesign-apply",
+						s.sysdesign_apply_btn,
+						ButtonVariant::Primary,
+						true,
+						cx.listener(|view, _, window, cx| {
+							view.apply_sysdesign_input(window, cx);
+						}),
+					))
+					.child(action_button(
+						"btn-sysdesign-random",
+						s.sysdesign_random_btn,
+						ButtonVariant::Tonal,
+						true,
+						cx.listener(|view, _, _, cx| {
+							view.pick_random_sysdesign(cx);
+						}),
+					)),
+			);
+
+		let mut level_pills = div().flex().flex_wrap().items_center().gap(px(6.0));
+		for level in SystemDesignLevel::ALL {
+			level_pills = level_pills.child(option_pill(
+				SharedString::from(format!("sd-level-{}", level.slug())),
+				level.label(locale),
+				self.sysdesign_level == level,
+				cx.listener(move |view, _, _, cx| view.set_sysdesign_level(level, cx)),
+			));
+		}
+
+		let level_section = div()
+			.w_full()
+			.min_w(px(0.0))
+			.flex()
+			.flex_col()
+			.gap(px(6.0))
+			.child(
+				div()
+					.w_full()
+					.flex()
+					.flex_wrap()
+					.items_center()
+					.justify_between()
+					.gap_2()
+					.child(section_label(s.sysdesign_level_label))
+					.child(level_pills),
+			)
+			.child(
+				div()
+					.text_xs()
+					.line_height(relative(1.5))
+					.text_color(theme::text_muted())
+					.child(self.sysdesign_level.description(locale)),
+			);
+
+		let mut curated_pills = div()
+			.w_full()
+			.min_w(px(0.0))
+			.flex()
+			.flex_wrap()
+			.items_center()
+			.gap(px(6.0));
+		for (idx, spec) in CURATED_SYSTEM_DESIGN_PROBLEMS.iter().enumerate() {
+			let active = active_problem.curated_index == Some(idx);
+			curated_pills = curated_pills.child(option_pill(
+				SharedString::from(format!("sd-curated-{}", spec.id)),
+				spec.title,
+				active,
+				cx.listener(move |view, _, _, cx| {
+					view.apply_sysdesign_problem(system_design_from_spec(spec, idx), true, cx);
+				}),
+			));
+		}
+
+		let curated_section = div()
+			.w_full()
+			.min_w(px(0.0))
+			.flex()
+			.flex_col()
+			.gap_2()
+			.child(section_label(s.sysdesign_curated_label))
+			.child(curated_pills);
+
+		let controls_panel = div()
+			.w_full()
+			.min_w(px(0.0))
+			.p_4()
+			.rounded_xl()
+			.bg(theme::bg_panel())
+			.border_1()
+			.border_color(theme::border_subtle())
+			.flex()
+			.flex_col()
+			.gap_3()
+			.child(input_section)
+			.child(level_section)
+			.child(curated_section);
+
+		let mut meta_pills = div()
+			.flex()
+			.flex_wrap()
+			.items_center()
+			.gap(px(6.0))
+			.child(status_pill(
+				if active_problem.is_curated {
+					s.sysdesign_curated_badge
+				} else {
+					s.sysdesign_custom_badge
+				},
+				if active_problem.is_curated {
+					StatusTone::Primary
+				} else {
+					StatusTone::Warn
+				},
+				false,
+			));
+		let active_level = active_problem
+			.recommended_level
+			.unwrap_or(self.sysdesign_level);
+		let level_tone = match active_level {
+			SystemDesignLevel::Mid => StatusTone::Good,
+			SystemDesignLevel::Senior => StatusTone::Warn,
+			SystemDesignLevel::Staff => StatusTone::Bad,
+		};
+		meta_pills = meta_pills.child(status_pill(active_level.label(locale), level_tone, true));
+		if let Some(domain) = active_problem.domain {
+			meta_pills = meta_pills.child(status_pill(
+				domain.label(locale),
+				StatusTone::Neutral,
+				false,
+			));
+		}
+
+		let mut roadmap_pills = div().flex().flex_wrap().items_center().gap(px(6.0));
+		for stage in SYSTEM_DESIGN_INTERVIEW_STAGES {
+			roadmap_pills = roadmap_pills.child(status_pill(
+				stage.get(locale),
+				StatusTone::Neutral,
+				false,
+			));
+		}
+
+		let problem_card = div()
+			.w_full()
+			.min_w(px(0.0))
+			.p_4()
+			.rounded_xl()
+			.bg(theme::bg_panel())
+			.border_1()
+			.border_color(theme::primary_container_border())
+			.flex()
+			.flex_col()
+			.gap_3()
+			.child(
+				div()
+					.w_full()
+					.flex()
+					.flex_wrap()
+					.items_center()
+					.justify_between()
+					.gap_2()
+					.child(
+						div()
+							.text_xl()
+							.font_weight(FontWeight::SEMIBOLD)
+							.text_color(theme::text_primary())
+							.child(active_problem.display_label()),
+					)
+					.child(meta_pills),
+			)
+			.child(
+				div()
+					.w_full()
+					.min_w(px(0.0))
+					.flex()
+					.flex_col()
+					.gap(px(4.0))
+					.child(section_label(s.sysdesign_statement_label))
+					.child(
+						div()
+							.text_sm()
+							.line_height(relative(1.6))
+							.text_color(theme::text_primary())
+							.child(active_problem.spoken_statement.clone()),
+					),
+			)
+			.child(
+				div()
+					.w_full()
+					.min_w(px(0.0))
+					.flex()
+					.flex_col()
+					.gap(px(6.0))
+					.child(section_label(s.sysdesign_roadmap_label))
+					.child(roadmap_pills),
+			);
+
+		div()
+			.w_full()
+			.min_w(px(0.0))
+			.flex()
+			.flex_col()
+			.gap_3()
+			.child(controls_panel)
+			.child(problem_card)
+			.into_any_element()
+	}
+
+	fn render_custom_roleplay_studio(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+		let locale = self.locale();
+		let s = self.strings();
+		let is_focused = self.custom_prompt_focus.is_focused(window);
+		let is_empty = self.custom_prompt_input.is_empty();
+
+		let input_display: AnyElement = if is_empty && !is_focused {
+			div()
+				.flex_1()
+				.min_w(px(0.0))
+				.text_sm()
+				.line_height(relative(1.5))
+				.text_color(theme::text_muted())
+				.child(s.custom_roleplay_placeholder)
+				.into_any_element()
+		} else {
+			let before = self.custom_prompt_input.before_cursor().to_string();
+			let after = self.custom_prompt_input.after_cursor().to_string();
+			let mut line = div()
+				.flex_1()
+				.min_w(px(0.0))
+				.flex()
+				.flex_wrap()
+				.items_center()
+				.text_sm()
+				.line_height(relative(1.5))
+				.text_color(theme::text_primary());
+			if !before.is_empty() {
+				line = line.child(before);
+			}
+			if is_focused {
+				line = line.child(
+					div()
+						.w(px(2.0))
+						.h(px(16.0))
+						.mx(px(1.0))
+						.bg(theme::primary()),
+				);
+			}
+			if !after.is_empty() {
+				line = line.child(after);
+			} else if is_empty && is_focused {
+				line = line.child(
+					div()
+						.text_sm()
+						.text_color(theme::text_muted())
+						.child(s.custom_roleplay_placeholder),
+				);
+			}
+			line.into_any_element()
+		};
+
+		let mut input_box = div()
+			.id("custom-roleplay-input")
+			.track_focus(&self.custom_prompt_focus)
+			.flex_1()
+			.min_w(px(220.0))
+			.min_h(px(36.0))
+			.px_3()
+			.py(px(6.0))
+			.rounded_lg()
+			.bg(theme::bg_card())
+			.border_1()
+			.border_color(if is_focused {
+				theme::border_focus()
+			} else {
+				theme::border_default()
+			})
+			.cursor_text()
+			.flex()
+			.items_center()
+			.justify_between()
+			.gap_2()
+			.on_mouse_down(
+				MouseButton::Left,
+				cx.listener(|view, _, window, cx| {
+					window.focus(&view.custom_prompt_focus, cx);
+					cx.notify();
+				}),
+			)
+			.child(input_display);
+
+		if !is_empty {
+			input_box = input_box.child(
+				div()
+					.id("custom-roleplay-clear")
+					.px(px(6.0))
+					.py(px(2.0))
+					.rounded_md()
+					.text_xs()
+					.text_color(theme::text_muted())
+					.cursor_pointer()
+					.hover(|st| st.bg(theme::bg_hover()).text_color(theme::text_primary()))
+					.on_mouse_down(MouseButton::Left, |_, _, cx| {
+						cx.stop_propagation();
+					})
+					.on_click(cx.listener(|view, _, window, cx| {
+						cx.stop_propagation();
+						view.custom_prompt_input.clear();
+						window.focus(&view.custom_prompt_focus, cx);
+						cx.notify();
+					}))
+					.child("×"),
+			);
+		}
+
+		let mut preset_pills = div()
+			.w_full()
+			.min_w(px(0.0))
+			.flex()
+			.flex_wrap()
+			.items_center()
+			.gap(px(6.0));
+		for (idx, preset) in CUSTOM_ROLEPLAY_PRESETS.iter().enumerate() {
+			let label = preset.get(locale);
+			let active = self.custom_prompt_input.text().trim() == label;
+			preset_pills = preset_pills.child(option_pill(
+				SharedString::from(format!("custom-preset-{idx}")),
+				label,
+				active,
+				cx.listener(move |view, _, _, cx| {
+					view.apply_custom_scenario_preset(label, cx);
+				}),
+			));
+		}
+
+		let controls_panel = div()
+			.w_full()
+			.min_w(px(0.0))
+			.p_4()
+			.rounded_xl()
+			.bg(theme::bg_panel())
+			.border_1()
+			.border_color(theme::border_subtle())
+			.flex()
+			.flex_col()
+			.gap_3()
+			.child(
+				div()
+					.w_full()
+					.min_w(px(0.0))
+					.flex()
+					.flex_col()
+					.gap(px(6.0))
+					.child(section_label(s.custom_roleplay_input_label))
+					.child(
+						div()
+							.w_full()
+							.min_w(px(0.0))
+							.flex()
+							.flex_wrap()
+							.items_center()
+							.gap_2()
+							.child(input_box)
+							.child(action_button(
+								"btn-custom-generate",
+								if self.custom_scenario_generating {
+									s.custom_roleplay_generating_btn
+								} else {
+									s.custom_roleplay_generate_btn
+								},
+								ButtonVariant::Primary,
+								!self.custom_scenario_generating,
+								cx.listener(|view, _, window, cx| {
+									view.trigger_generate_custom_scenario(window, cx);
+								}),
+							)),
+					),
+			)
+			.child(
+				div()
+					.w_full()
+					.min_w(px(0.0))
+					.flex()
+					.flex_col()
+					.gap_2()
+					.child(section_label(s.custom_roleplay_presets_label))
+					.child(preset_pills),
+			);
+
+		let mut wrapper = div()
+			.w_full()
+			.min_w(px(0.0))
+			.flex()
+			.flex_col()
+			.gap_3()
+			.child(controls_panel);
+
+		if let Some(custom) = &self.mission.custom_scenario {
+			let mut header = div()
+				.w_full()
+				.flex()
+				.flex_wrap()
+				.items_center()
+				.justify_between()
+				.gap_2()
+				.child(
+					div()
+						.text_xl()
+						.font_weight(FontWeight::SEMIBOLD)
+						.text_color(theme::text_primary())
+						.child(custom.title.clone()),
+				);
+			if self.custom_scenario_generating {
+				header = header.child(status_pill(
+					s.custom_roleplay_generating_btn,
+					StatusTone::Warn,
+					true,
+				));
+			}
+
+			let mut preview_card = div()
+				.w_full()
+				.min_w(px(0.0))
+				.p_4()
+				.rounded_xl()
+				.bg(theme::bg_panel())
+				.border_1()
+				.border_color(theme::primary_container_border())
+				.flex()
+				.flex_col()
+				.gap_2()
+				.child(header);
+			if !custom.scene_summary.trim().is_empty() {
+				preview_card = preview_card
+					.child(section_label(s.brief_context_label))
+					.child(
+						div()
+							.text_sm()
+							.line_height(relative(1.6))
+							.text_color(theme::text_primary())
+							.child(custom.scene_summary.clone()),
+					);
+			}
+			wrapper = wrapper.child(preview_card);
+		}
+
+		wrapper.into_any_element()
+	}
+
 	fn render_mission_brief(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
 		let locale = self.locale();
 		let s = self.strings();
 		let scenario_spec_opt = self.mission.scenario_id.map(scenario_spec);
 		let active_sub = self.mission.active_sub_scenario();
-		let is_leetcode = self.mission.scenario_id == Some(ScenarioId::LeetCode);
 
 		let mut scenario_pills = div().flex().flex_wrap().items_center().gap_2();
 		for id in ScenarioId::ALL {
@@ -4694,39 +5616,133 @@ impl SpeakingCoachView {
 					.justify_between()
 					.gap_2()
 					.child(status_pill(s.mission_brief_badge, StatusTone::Primary, true))
-					.child(status_pill(
-						i18n::fmt_mission_turns_option(
-							locale,
-							self.mission.effective_target_turns(),
-						),
-						StatusTone::Neutral,
-						false,
-					)),
+					.child(
+						div()
+							.flex()
+							.flex_wrap()
+							.items_center()
+							.gap_2()
+							.child(option_pill(
+								"brief-curveball-toggle",
+								if self.curveballs_enabled {
+									s.curveball_auto_on
+								} else {
+									s.curveball_auto_off
+								},
+								self.curveballs_enabled,
+								cx.listener(|view, _, _, cx| {
+									view.toggle_curveballs_enabled(cx);
+								}),
+							))
+							.child(status_pill(
+								i18n::fmt_mission_turns_option(
+									locale,
+									self.mission.effective_target_turns(),
+								),
+								StatusTone::Neutral,
+								false,
+							)),
+					),
 			)
 			.child(brief_selectors);
 
-		if is_leetcode {
-			brief_card = brief_card.child(self.render_leetcode_studio(window, cx));
-		} else {
-			if let Some(cat) = self.mission.scenario_id {
-				let subs = sub_scenarios_for(cat);
-				if !subs.is_empty() {
-					let mut sub_pills = div()
-						.w_full()
-						.min_w(px(0.0))
-						.flex()
-						.flex_wrap()
-						.items_center()
-						.gap(px(6.0));
-					for sub in subs {
-						let is_active = self.mission.sub_scenario_id == Some(sub.id);
-						sub_pills = sub_pills.child(option_pill(
-							SharedString::from(format!("brief-sub-{}", sub.id)),
-							sub.title.get(locale),
-							is_active,
-							cx.listener(move |view, _, _, cx| view.select_sub_scenario(sub, cx)),
-						));
+		match self.mission.scenario_id {
+			Some(ScenarioId::LeetCode) => {
+				brief_card = brief_card.child(self.render_leetcode_studio(window, cx));
+			}
+			Some(ScenarioId::SystemDesign) => {
+				brief_card = brief_card.child(self.render_sysdesign_studio(window, cx));
+			}
+			Some(ScenarioId::Custom) => {
+				brief_card = brief_card.child(self.render_custom_roleplay_studio(window, cx));
+			}
+			_ => {
+				if let Some(cat) = self.mission.scenario_id {
+					let subs = sub_scenarios_for(cat);
+					if !subs.is_empty() {
+						let mut sub_pills = div()
+							.w_full()
+							.min_w(px(0.0))
+							.flex()
+							.flex_wrap()
+							.items_center()
+							.gap(px(6.0));
+						for sub in subs {
+							let is_active = self.mission.sub_scenario_id == Some(sub.id);
+							sub_pills = sub_pills.child(option_pill(
+								SharedString::from(format!("brief-sub-{}", sub.id)),
+								sub.title.get(locale),
+								is_active,
+								cx.listener(move |view, _, _, cx| view.select_sub_scenario(sub, cx)),
+							));
+						}
+						brief_card = brief_card.child(
+							div()
+								.w_full()
+								.min_w(px(0.0))
+								.p_3()
+								.rounded_xl()
+								.bg(theme::bg_panel())
+								.border_1()
+								.border_color(theme::border_subtle())
+								.flex()
+								.flex_col()
+								.gap_2()
+								.child(
+									div()
+										.w_full()
+										.flex()
+										.flex_wrap()
+										.items_center()
+										.justify_between()
+										.gap_2()
+										.child(section_label(s.brief_sub_scenario_label))
+										.child(action_button(
+											"brief-shuffle",
+											s.brief_shuffle_btn,
+											ButtonVariant::Tonal,
+											true,
+											cx.listener(|view, _, _, cx| {
+												view.shuffle_sub_scenario(cx);
+											}),
+										)),
+								)
+								.child(sub_pills),
+						);
 					}
+				}
+
+				let subtitle_text = active_sub
+					.map(|sub| sub.subtitle.get(locale))
+					.or_else(|| scenario_spec_opt.map(|spec| spec.subtitle.get(locale)));
+				let mut title_block = div()
+					.w_full()
+					.min_w(px(0.0))
+					.flex()
+					.flex_col()
+					.gap_1()
+					.child(
+						div()
+							.text_xl()
+							.font_weight(FontWeight::SEMIBOLD)
+							.text_color(theme::text_primary())
+							.child(self.mission_title()),
+					);
+				if let Some(sub_text) = subtitle_text {
+					title_block = title_block.child(
+						div()
+							.text_sm()
+							.line_height(relative(1.6))
+							.text_color(theme::text_secondary())
+							.child(sub_text),
+					);
+				}
+				brief_card = brief_card.child(title_block);
+
+				let goal_text = active_sub
+					.map(|sub| sub.mission_goal.get(locale))
+					.or_else(|| scenario_spec_opt.map(|spec| spec.mission_goal.get(locale)));
+				if let Some(goal) = goal_text {
 					brief_card = brief_card.child(
 						div()
 							.w_full()
@@ -4738,83 +5754,17 @@ impl SpeakingCoachView {
 							.border_color(theme::border_subtle())
 							.flex()
 							.flex_col()
-							.gap_2()
+							.gap(px(4.0))
+							.child(section_label(s.mission_goal_label))
 							.child(
 								div()
-									.w_full()
-									.flex()
-									.flex_wrap()
-									.items_center()
-									.justify_between()
-									.gap_2()
-									.child(section_label(s.brief_sub_scenario_label))
-									.child(action_button(
-										"brief-shuffle",
-										s.brief_shuffle_btn,
-										ButtonVariant::Tonal,
-										true,
-										cx.listener(|view, _, _, cx| {
-											view.shuffle_sub_scenario(cx);
-										}),
-									)),
-							)
-							.child(sub_pills),
+									.text_sm()
+									.line_height(relative(1.6))
+									.text_color(theme::text_primary())
+									.child(goal),
+							),
 					);
 				}
-			}
-
-			let subtitle_text = active_sub
-				.map(|sub| sub.subtitle.get(locale))
-				.or_else(|| scenario_spec_opt.map(|spec| spec.subtitle.get(locale)));
-			let mut title_block = div()
-				.w_full()
-				.min_w(px(0.0))
-				.flex()
-				.flex_col()
-				.gap_1()
-				.child(
-					div()
-						.text_xl()
-						.font_weight(FontWeight::SEMIBOLD)
-						.text_color(theme::text_primary())
-						.child(self.mission_title()),
-				);
-			if let Some(sub_text) = subtitle_text {
-				title_block = title_block.child(
-					div()
-						.text_sm()
-						.line_height(relative(1.6))
-						.text_color(theme::text_secondary())
-						.child(sub_text),
-				);
-			}
-			brief_card = brief_card.child(title_block);
-
-			let goal_text = active_sub
-				.map(|sub| sub.mission_goal.get(locale))
-				.or_else(|| scenario_spec_opt.map(|spec| spec.mission_goal.get(locale)));
-			if let Some(goal) = goal_text {
-				brief_card = brief_card.child(
-					div()
-						.w_full()
-						.min_w(px(0.0))
-						.p_3()
-						.rounded_xl()
-						.bg(theme::bg_panel())
-						.border_1()
-						.border_color(theme::border_subtle())
-						.flex()
-						.flex_col()
-						.gap(px(4.0))
-						.child(section_label(s.mission_goal_label))
-						.child(
-							div()
-								.text_sm()
-								.line_height(relative(1.6))
-								.text_color(theme::text_primary())
-								.child(goal),
-						),
-				);
 			}
 		}
 
@@ -4830,6 +5780,19 @@ impl SpeakingCoachView {
 					.child(target_cards),
 			);
 		}
+
+		let begin_btn_label = match self.mission.scenario_id {
+			Some(ScenarioId::LeetCode) => s.leetcode_begin_btn,
+			Some(ScenarioId::SystemDesign) => s.sysdesign_begin_btn,
+			Some(ScenarioId::Custom) => s.custom_roleplay_begin_btn,
+			_ => s.begin_with_ai_btn,
+		};
+		let tip_body_label = match self.mission.scenario_id {
+			Some(ScenarioId::LeetCode) => s.leetcode_tip_body,
+			Some(ScenarioId::SystemDesign) => s.sysdesign_tip_body,
+			Some(ScenarioId::Custom) => s.custom_roleplay_tip_body,
+			_ => s.mission_tip_body,
+		};
 
 		brief_card
 			.child(
@@ -4861,11 +5824,7 @@ impl SpeakingCoachView {
 							.gap_2()
 							.child(action_button(
 								"btn-begin-with-ai",
-								if is_leetcode {
-									s.leetcode_begin_btn
-								} else {
-									s.begin_with_ai_btn
-								},
+								begin_btn_label,
 								ButtonVariant::Primary,
 								true,
 								cx.listener(move |view, _, window, cx| {
@@ -4901,11 +5860,7 @@ impl SpeakingCoachView {
 					.text_xs()
 					.line_height(relative(1.55))
 					.text_color(theme::text_muted())
-					.child(if is_leetcode {
-						s.leetcode_tip_body
-					} else {
-						s.mission_tip_body
-					}),
+					.child(tip_body_label),
 			)
 			.into_any_element()
 	}
@@ -4975,6 +5930,43 @@ impl SpeakingCoachView {
 			);
 		}
 
+		let mut strip_actions = div()
+			.flex_shrink_0()
+			.flex()
+			.items_center()
+			.gap(px(6.0))
+			.child(action_button(
+				"btn-throw-curveball",
+				s.curveball_throw_btn,
+				ButtonVariant::Tinted(StatusTone::Warn),
+				true,
+				cx.listener(|view, _, _, cx| {
+					view.trigger_curveball(false, cx);
+				}),
+			));
+
+		if self.mission.is_technical_interview() {
+			strip_actions = strip_actions.child(action_button(
+				"btn-targets-scratchpad",
+				s.scratchpad_toggle_btn,
+				if self.scratchpad_open {
+					ButtonVariant::Tonal
+				} else {
+					ButtonVariant::Subtle
+				},
+				true,
+				cx.listener(|view, _, window, cx| {
+					view.scratchpad_open = !view.scratchpad_open;
+					if view.scratchpad_open {
+						window.focus(&view.scratchpad_focus, cx);
+					} else {
+						window.focus(&view.root_focus, cx);
+					}
+					cx.notify();
+				}),
+			));
+		}
+
 		div()
 			.w_full()
 			.min_w(px(0.0))
@@ -5001,6 +5993,224 @@ impl SpeakingCoachView {
 					)),
 			)
 			.child(pills)
+			.child(strip_actions)
+			.into_any_element()
+	}
+
+	fn render_active_curveball_banner(&self) -> Option<AnyElement> {
+		let cb = self.active_curveball?;
+		let locale = self.locale();
+		let s = self.strings();
+		let c = StatusTone::Warn.colors();
+
+		Some(
+			div()
+				.w_full()
+				.min_w(px(0.0))
+				.flex_shrink_0()
+				.px_6()
+				.py_2()
+				.bg(c.bg)
+				.border_b_1()
+				.border_color(c.border)
+				.flex()
+				.flex_wrap()
+				.items_center()
+				.gap_2()
+				.child(status_pill(s.curveball_active_badge, StatusTone::Warn, true))
+				.child(
+					div()
+						.text_xs()
+						.font_weight(FontWeight::SEMIBOLD)
+						.text_color(c.fg)
+						.child(cb.title.get(locale)),
+				)
+				.child(
+					div()
+						.flex_1()
+						.min_w(px(160.0))
+						.text_xs()
+						.line_height(relative(1.45))
+						.text_color(theme::text_secondary())
+						.child(cb.hint.get(locale)),
+				)
+				.into_any_element(),
+		)
+	}
+
+	fn render_interview_scratchpad(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+		let s = self.strings();
+		let is_focused = self.scratchpad_focus.is_focused(window);
+		let is_empty = self.scratchpad_input.is_empty();
+
+		let text_display: AnyElement = if is_empty && !is_focused {
+			div()
+				.w_full()
+				.min_w(px(0.0))
+				.text_sm()
+				.line_height(relative(1.55))
+				.text_color(theme::text_muted())
+				.child(s.scratchpad_placeholder)
+				.into_any_element()
+		} else {
+			let before = self.scratchpad_input.before_cursor().to_string();
+			let after = self.scratchpad_input.after_cursor().to_string();
+			let before_lines: Vec<&str> = before.split('\n').collect();
+			let after_lines: Vec<&str> = after.split('\n').collect();
+			let mut container = div()
+				.w_full()
+				.min_w(px(0.0))
+				.flex()
+				.flex_col()
+				.gap(px(2.0))
+				.text_sm()
+				.line_height(relative(1.55))
+				.text_color(theme::text_primary());
+			if before_lines.len() > 1 {
+				for &line_text in &before_lines[..before_lines.len() - 1] {
+					container = container.child(
+						div()
+							.w_full()
+							.min_h(px(18.0))
+							.child(line_text.to_string()),
+					);
+				}
+			}
+			let cursor_before = before_lines.last().copied().unwrap_or("");
+			let cursor_after = after_lines.first().copied().unwrap_or("");
+			let mut cursor_line = div()
+				.w_full()
+				.min_h(px(18.0))
+				.flex()
+				.flex_wrap()
+				.items_center();
+			if !cursor_before.is_empty() {
+				cursor_line = cursor_line.child(cursor_before.to_string());
+			}
+			if is_focused {
+				cursor_line = cursor_line.child(
+					div()
+						.w(px(2.0))
+						.h(px(16.0))
+						.mx(px(1.0))
+						.bg(theme::primary()),
+				);
+			}
+			if !cursor_after.is_empty() {
+				cursor_line = cursor_line.child(cursor_after.to_string());
+			} else if is_empty && is_focused {
+				cursor_line = cursor_line.child(
+					div()
+						.text_sm()
+						.text_color(theme::text_muted())
+						.child(s.scratchpad_placeholder),
+				);
+			}
+			container = container.child(cursor_line);
+			if after_lines.len() > 1 {
+				for &line_text in &after_lines[1..] {
+					container = container.child(
+						div()
+							.w_full()
+							.min_h(px(18.0))
+							.child(line_text.to_string()),
+					);
+				}
+			}
+			container.into_any_element()
+		};
+
+		div()
+			.w_full()
+			.min_w(px(0.0))
+			.flex_shrink_0()
+			.px_6()
+			.pt_2()
+			.child(
+				div()
+					.w_full()
+					.max_w(px(1080.0))
+					.mx_auto()
+					.p_3()
+					.rounded_xl()
+					.bg(theme::bg_panel())
+					.border_1()
+					.border_color(if is_focused {
+						theme::border_focus()
+					} else {
+						theme::border_default()
+					})
+					.flex()
+					.flex_col()
+					.gap_2()
+					.child(
+						div()
+							.w_full()
+							.flex()
+							.flex_wrap()
+							.items_center()
+							.justify_between()
+							.gap_2()
+							.child(section_label(s.scratchpad_title))
+							.child(
+								div()
+									.flex()
+									.items_center()
+									.gap(px(6.0))
+									.child(action_button(
+										"btn-scratchpad-clear",
+										s.scratchpad_clear_btn,
+										ButtonVariant::Ghost,
+										!is_empty,
+										cx.listener(|view, _, window, cx| {
+											view.scratchpad_input.clear();
+											window.focus(&view.scratchpad_focus, cx);
+											cx.notify();
+										}),
+									))
+									.child(action_button(
+										"btn-scratchpad-close",
+										"×",
+										ButtonVariant::Ghost,
+										true,
+										cx.listener(|view, _, window, cx| {
+											view.scratchpad_open = false;
+											window.focus(&view.root_focus, cx);
+											cx.notify();
+										}),
+									)),
+							),
+					)
+					.child(
+						div()
+							.id("interview-scratchpad-input")
+							.track_focus(&self.scratchpad_focus)
+							.w_full()
+							.min_w(px(0.0))
+							.min_h(px(72.0))
+							.max_h(px(140.0))
+							.overflow_y_scroll()
+							.px_3()
+							.py_2()
+							.rounded_lg()
+							.bg(theme::bg_card())
+							.border_1()
+							.border_color(if is_focused {
+								theme::border_focus()
+							} else {
+								theme::border_subtle()
+							})
+							.cursor_text()
+							.on_mouse_down(
+								MouseButton::Left,
+								cx.listener(|view, _, window, cx| {
+									window.focus(&view.scratchpad_focus, cx);
+									cx.notify();
+								}),
+							)
+							.child(text_display),
+					),
+			)
 			.into_any_element()
 	}
 
@@ -5780,6 +6990,10 @@ impl SpeakingCoachView {
 			canvas_col = canvas_col.child(self.render_active_targets_strip(cx));
 		}
 
+		if let Some(curveball_banner) = self.render_active_curveball_banner() {
+			canvas_col = canvas_col.child(curveball_banner);
+		}
+
 		if let Some(loading) = &self.loading_banner {
 			let c = StatusTone::Info.colors();
 			canvas_col = canvas_col.child(
@@ -5814,8 +7028,12 @@ impl SpeakingCoachView {
 			);
 		}
 
+		canvas_col = canvas_col.child(stream);
+		if self.mission.is_technical_interview() && self.scratchpad_open {
+			canvas_col = canvas_col.child(self.render_interview_scratchpad(window, cx));
+		}
+
 		canvas_col
-			.child(stream)
 			.child(self.render_floating_composer(window, cx))
 			.into_any_element()
 	}
@@ -7939,6 +9157,305 @@ impl SpeakingCoachView {
 			.into_any_element()
 	}
 
+	fn render_interview_rubric_section(
+		&self,
+		kind: TechnicalInterviewKind,
+		avg_pronunciation_pct: Option<f32>,
+		user_turns: usize,
+		cx: &mut Context<Self>,
+	) -> AnyElement {
+		let locale = self.locale();
+		let s = self.strings();
+		let user_utterances: Vec<&str> = self
+			.turns
+			.iter()
+			.filter(|t| t.role == TurnRole::User)
+			.map(|t| t.fast_transcript.as_str())
+			.collect();
+		let scorecard = evaluate_technical_interview(
+			kind,
+			&user_utterances,
+			self.scratchpad_input.text(),
+			avg_pronunciation_pct,
+		);
+		let overall_tone = if scorecard.overall_pct >= 80 {
+			StatusTone::Good
+		} else if scorecard.overall_pct >= 55 {
+			StatusTone::Warn
+		} else {
+			StatusTone::Bad
+		};
+
+		let mut dims_col = div().w_full().min_w(px(0.0)).flex().flex_col().gap_2();
+		for dim in &scorecard.dimensions {
+			let dim_tone = if dim.score_pct >= 80 {
+				StatusTone::Good
+			} else if dim.score_pct >= 50 {
+				StatusTone::Warn
+			} else {
+				StatusTone::Bad
+			};
+			let bar_color = dim_tone.colors().dot;
+			let mut dim_card = div()
+				.w_full()
+				.min_w(px(0.0))
+				.p_3()
+				.rounded_xl()
+				.bg(theme::bg_panel())
+				.border_1()
+				.border_color(theme::border_subtle())
+				.flex()
+				.flex_col()
+				.gap(px(6.0))
+				.child(
+					div()
+						.w_full()
+						.flex()
+						.items_center()
+						.justify_between()
+						.gap_2()
+						.child(
+							div()
+								.text_sm()
+								.font_weight(FontWeight::SEMIBOLD)
+								.text_color(theme::text_primary())
+								.child(dim.label.get(locale)),
+						)
+						.child(status_pill(format!("{}%", dim.score_pct), dim_tone, false)),
+				)
+				.child(
+					div()
+						.w_full()
+						.h(px(6.0))
+						.rounded_full()
+						.bg(theme::bg_elevated())
+						.overflow_hidden()
+						.child(
+							div()
+								.h_full()
+								.w(relative(dim.score_pct as f32 / 100.0))
+								.rounded_full()
+								.bg(bar_color),
+						),
+				);
+
+			if !dim.matched_signals.is_empty() {
+				let mut chips = div().flex().flex_wrap().gap(px(5.0));
+				for sig in &dim.matched_signals {
+					chips = chips.child(
+						div()
+							.px_2()
+							.py(px(2.0))
+							.rounded_full()
+							.bg(theme::bg_elevated())
+							.border_1()
+							.border_color(theme::border_subtle())
+							.text_xs()
+							.text_color(theme::text_secondary())
+							.child(sig.clone()),
+					);
+				}
+				dim_card = dim_card.child(chips);
+			}
+
+			dim_card = dim_card.child(
+				div()
+					.text_xs()
+					.line_height(relative(1.5))
+					.text_color(theme::text_secondary())
+					.child(dim.missing_tip.get(locale)),
+			);
+			dims_col = dims_col.child(dim_card);
+		}
+
+		let mut section = div()
+			.w_full()
+			.min_w(px(0.0))
+			.flex()
+			.flex_col()
+			.gap_2()
+			.child(
+				div()
+					.w_full()
+					.flex()
+					.flex_wrap()
+					.items_center()
+					.justify_between()
+					.gap_2()
+					.child(
+						div()
+							.flex()
+							.flex_wrap()
+							.items_center()
+							.gap_2()
+							.child(section_label(s.rubric_section_title))
+							.child(status_pill(
+								format!(
+									"{} · {}% · {}",
+									s.rubric_overall_label,
+									scorecard.overall_pct,
+									scorecard.verdict.get(locale)
+								),
+								overall_tone,
+								true,
+							)),
+					)
+					.child(action_button(
+						"btn-generate-debrief",
+						if self.debrief_generating {
+							s.debrief_generating_btn
+						} else {
+							s.debrief_generate_btn
+						},
+						ButtonVariant::Tonal,
+						!self.debrief_generating && user_turns > 0,
+						cx.listener(move |view, _, _, cx| {
+							view.trigger_interview_debrief(kind, cx);
+						}),
+					)),
+			)
+			.child(dims_col);
+
+		if let Some(debrief) = &self.interview_debrief {
+			let hire_tone = match debrief.hire_signal.as_str() {
+				"Strong Hire" | "Hire" => StatusTone::Good,
+				"Lean Hire" => StatusTone::Warn,
+				_ => StatusTone::Bad,
+			};
+			let mut debrief_card = div()
+				.w_full()
+				.min_w(px(0.0))
+				.p_4()
+				.rounded_xl()
+				.bg(theme::bg_panel())
+				.border_1()
+				.border_color(theme::primary_container_border())
+				.flex()
+				.flex_col()
+				.gap_3()
+				.child(
+					div()
+						.w_full()
+						.flex()
+						.flex_wrap()
+						.items_center()
+						.justify_between()
+						.gap_2()
+						.child(status_pill(debrief.hire_signal.clone(), hire_tone, true)),
+				);
+
+			if !debrief.summary_zh.trim().is_empty() {
+				debrief_card = debrief_card.child(
+					div()
+						.text_sm()
+						.line_height(relative(1.6))
+						.text_color(theme::text_primary())
+						.child(debrief.summary_zh.clone()),
+				);
+			}
+
+			if !debrief.strengths_zh.is_empty() {
+				let mut list = div()
+					.w_full()
+					.flex()
+					.flex_col()
+					.gap(px(4.0))
+					.child(section_label(s.debrief_strengths_label));
+				for item in &debrief.strengths_zh {
+					list = list.child(
+						div()
+							.text_xs()
+							.line_height(relative(1.55))
+							.text_color(StatusTone::Good.colors().fg)
+							.child(format!("• {item}")),
+					);
+				}
+				debrief_card = debrief_card.child(list);
+			}
+
+			if !debrief.gaps_zh.is_empty() {
+				let mut list = div()
+					.w_full()
+					.flex()
+					.flex_col()
+					.gap(px(4.0))
+					.child(section_label(s.debrief_gaps_label));
+				for item in &debrief.gaps_zh {
+					list = list.child(
+						div()
+							.text_xs()
+							.line_height(relative(1.55))
+							.text_color(StatusTone::Warn.colors().fg)
+							.child(format!("• {item}")),
+					);
+				}
+				debrief_card = debrief_card.child(list);
+			}
+
+			if !debrief.model_answer_en.trim().is_empty() {
+				let model_answer = debrief.model_answer_en.clone();
+				let debrief_tag = SharedString::from("debrief-model-answer");
+				let debrief_active = self.is_demo_tag_active(debrief_tag.as_ref());
+				let debrief_tag_click = debrief_tag.clone();
+				debrief_card = debrief_card.child(
+					div()
+						.w_full()
+						.min_w(px(0.0))
+						.p_3()
+						.rounded_lg()
+						.bg(theme::primary_container())
+						.border_1()
+						.border_color(theme::primary_container_border())
+						.flex()
+						.flex_col()
+						.gap_2()
+						.child(
+							div()
+								.w_full()
+								.flex()
+								.items_center()
+								.justify_between()
+								.gap_2()
+								.child(section_label(s.debrief_model_answer_label))
+								.child(action_button(
+									debrief_tag,
+									if debrief_active {
+										s.stop_short_btn
+									} else {
+										s.summary_listen_btn
+									},
+									if debrief_active {
+										ButtonVariant::Tinted(StatusTone::Bad)
+									} else {
+										ButtonVariant::Tonal
+									},
+									debrief_active || self.engines_ready,
+									cx.listener(move |view, _, _, cx| {
+										view.toggle_demo_speech(
+											debrief_tag_click.clone(),
+											model_answer.clone(),
+											None,
+											cx,
+										);
+									}),
+								)),
+						)
+						.child(
+							div()
+								.text_sm()
+								.line_height(relative(1.6))
+								.text_color(theme::on_primary_container())
+								.child(debrief.model_answer_en.clone()),
+						),
+				);
+			}
+
+			section = section.child(debrief_card);
+		}
+
+		section.into_any_element()
+	}
+
 	fn render_session_summary_modal(&self, cx: &mut Context<Self>) -> AnyElement {
 		let s = self.strings();
 		let cards: Vec<&CoachDiagnosis> = self
@@ -8128,17 +9645,27 @@ impl SpeakingCoachView {
 			.flex()
 			.flex_col()
 			.gap_4()
-			.child(stats_row)
-			.child(
-				div()
-					.w_full()
-					.min_w(px(0.0))
-					.flex()
-					.flex_col()
-					.gap_2()
-					.child(section_label(s.summary_sec_upgrades))
-					.child(upgrades_col),
-			);
+			.child(stats_row);
+
+		if let Some(kind) = self.mission.technical_interview_kind() {
+			scroll_body = scroll_body.child(self.render_interview_rubric_section(
+				kind,
+				summary.avg_pronunciation_pct,
+				summary.user_turns,
+				cx,
+			));
+		}
+
+		scroll_body = scroll_body.child(
+			div()
+				.w_full()
+				.min_w(px(0.0))
+				.flex()
+				.flex_col()
+				.gap_2()
+				.child(section_label(s.summary_sec_upgrades))
+				.child(upgrades_col),
+		);
 
 		if !summary.saved_collocations.is_empty() {
 			let mut chips = div().flex().flex_wrap().gap(px(6.0));

@@ -12,8 +12,14 @@ use roarel_domain::fluency_sprint::{
 };
 use roarel_domain::config::{ResolvedConfig, TargetAccent, TurnModeConfig, UiLocale};
 use roarel_domain::fsrs::{FsrsRating, schedule_review};
+use roarel_domain::interview_rubric::{
+	GeneratedCustomScenario, InterviewDebrief, TechnicalInterviewKind, custom_scenario_json_schema,
+	evaluate_technical_interview, fallback_custom_scenario, interview_debrief_json_schema,
+	parse_custom_scenario_output, parse_interview_debrief_output,
+};
 use roarel_domain::leetcode::parse_leetcode_scenario_tag;
 use roarel_domain::material_parser::{parse_warmup_llm_output, warmup_json_schema};
+use roarel_domain::system_design::parse_system_design_scenario_tag;
 use roarel_domain::models::{
 	ABNORMAL_PAUSE_THRESHOLD_MS, AnalysisStatus, CoachDiagnosis, FsrsState, LearnerMemoryItem,
 	LearnerProfile, MaterialCard, MaterialId, MaterialSourceType, Millis, ProsodySummary,
@@ -107,6 +113,8 @@ pub enum PipelineEvent {
 	DueReviewCountChanged(usize),
 	MaterialsUpdated(Vec<MaterialCard>),
 	ReferencePlaybackChanged(bool),
+	CustomScenarioGenerated(Box<GeneratedCustomScenario>),
+	InterviewDebriefReady(Box<InterviewDebrief>),
 	StatusMessage(String),
 }
 
@@ -118,7 +126,7 @@ struct SlowPathJob {
 	duration_ms: Millis,
 	ui_locale: UiLocale,
 	target_accent: TargetAccent,
-	is_technical_interview: bool,
+	technical_interview_kind: Option<TechnicalInterviewKind>,
 }
 
 struct PendingRetryDrill {
@@ -156,7 +164,8 @@ struct OrchestratorState {
 	mission_target_turns: u8,
 	mission_target_phrases: Vec<String>,
 	scenario_directive: Option<String>,
-	is_technical_interview: bool,
+	technical_interview_kind: Option<TechnicalInterviewKind>,
+	active_curveball: Option<String>,
 }
 
 pub struct CoachOrchestrator {
@@ -288,7 +297,8 @@ impl CoachOrchestrator {
 			mission_target_turns,
 			mission_target_phrases: Vec::new(),
 			scenario_directive: None,
-			is_technical_interview: false,
+			technical_interview_kind: None,
+			active_curveball: None,
 		}));
 
 		let download_cancel = Arc::new(Mutex::new(None));
@@ -660,13 +670,223 @@ impl CoachOrchestrator {
 		target_turns: u8,
 		target_phrases: Vec<String>,
 		scenario_directive: Option<String>,
-		is_technical_interview: bool,
+		technical_interview_kind: Option<TechnicalInterviewKind>,
 	) {
 		let mut st = self.inner.lock().unwrap();
 		st.mission_target_turns = target_turns;
 		st.mission_target_phrases = target_phrases;
 		st.scenario_directive = scenario_directive;
-		st.is_technical_interview = is_technical_interview;
+		st.technical_interview_kind = technical_interview_kind;
+	}
+
+	pub fn set_active_curveball(&self, prompt_injection: Option<String>) {
+		let cleaned = prompt_injection
+			.map(|s| s.trim().to_string())
+			.filter(|s| !s.is_empty());
+		self.inner.lock().unwrap().active_curveball = cleaned;
+	}
+
+	pub fn generate_custom_scenario(&self, user_prompt: String) {
+		let locale = self.inner.lock().unwrap().profile.ui_locale;
+		let providers = self.current_providers();
+		let ui_tx = self.ui_tx.clone();
+		self.rt.handle().spawn(async move {
+			let trimmed = user_prompt.trim();
+			if trimmed.is_empty() {
+				let result = fallback_custom_scenario("", locale);
+				let _ = ui_tx.send(PipelineEvent::CustomScenarioGenerated(Box::new(result)));
+				return;
+			}
+			let generated = if let Some(prov) = providers {
+				let ui_lang = match locale {
+					UiLocale::ZhTw => "Traditional Chinese (繁體中文, Taiwan usage)",
+					UiLocale::ZhCn => "Simplified Chinese (简体中文, Mainland usage)",
+					UiLocale::En => "English",
+				};
+				let prompt = format!(
+					"Learner's desired scenario:\n\"{trimmed}\"\n\n\
+					 Generate a focused spoken English roleplay mission in strict JSON:\n\
+					 - title: short 3-8 word title in {ui_lang}.\n\
+					 - scene_summary: concise 1-2 sentence scene setup and goal in {ui_lang}.\n\
+					 - interlocutor_role: ENGLISH ONLY persona and behavioral instructions for the AI partner.\n\
+					 - starter_question: ENGLISH ONLY natural in-character spoken opening line (1-2 sentences, no markdown, no Chinese).\n\
+					 - target_phrases: 3 natural ENGLISH ONLY phrases tailored to this scene, each with an ENGLISH ONLY spoken example_sentence and a concise meaning in {ui_lang}."
+				);
+				match prov
+					.llm
+					.complete_json(
+						LlmRequest {
+							messages: vec![
+								ChatMessage {
+									role: "system".into(),
+									content: "You design realistic spoken English roleplay missions for adult learners. Output strict JSON only.".into(),
+								},
+								ChatMessage {
+									role: "user".into(),
+									content: prompt,
+								},
+							],
+							thinking: false,
+							json_schema: Some(custom_scenario_json_schema(locale)),
+							max_tokens: 900,
+							temperature: 0.5,
+							input_audio_wav: None,
+						},
+						CancellationToken::new(),
+					)
+					.await
+				{
+					Ok(raw) => match parse_custom_scenario_output(&raw) {
+						Ok(parsed) => parsed,
+						Err(err) => {
+							tracing::warn!(error = %err, "custom scenario parse failed; using fallback");
+							fallback_custom_scenario(&user_prompt, locale)
+						}
+					},
+					Err(err) => {
+						tracing::warn!(error = %err, "custom scenario LLM failed; using fallback");
+						fallback_custom_scenario(&user_prompt, locale)
+					}
+				}
+			} else {
+				fallback_custom_scenario(&user_prompt, locale)
+			};
+			let _ = ui_tx.send(PipelineEvent::CustomScenarioGenerated(Box::new(generated)));
+		});
+	}
+
+	pub fn generate_interview_debrief(
+		&self,
+		kind: TechnicalInterviewKind,
+		problem_label: String,
+		scratchpad_notes: String,
+	) {
+		let (locale, accent, history) = {
+			let st = self.inner.lock().unwrap();
+			(
+				st.profile.ui_locale,
+				st.profile.target_accent,
+				st.history.clone(),
+			)
+		};
+		let providers = self.current_providers();
+		let ui_tx = self.ui_tx.clone();
+		self.rt.handle().spawn(async move {
+			let user_utterances: Vec<&str> = history
+				.iter()
+				.filter(|m| m.role == "user")
+				.map(|m| m.content.as_str())
+				.collect();
+			let trimmed_notes = scratchpad_notes.trim();
+			let debrief = if let Some(prov) = providers
+				&& (!user_utterances.is_empty() || !trimmed_notes.is_empty())
+			{
+				let kind_label = match kind {
+					TechnicalInterviewKind::LeetCode => "LeetCode Coding Interview",
+					TechnicalInterviewKind::SystemDesign => "System Design Architecture Interview",
+				};
+				let ui_lang = match locale {
+					UiLocale::ZhTw => "Traditional Chinese (繁體中文, Taiwan usage)",
+					UiLocale::ZhCn => "Simplified Chinese (简体中文, Mainland usage)",
+					UiLocale::En => "concise English",
+				};
+				let accent_str = match accent {
+					TargetAccent::GeneralAmerican => "General American English",
+					TargetAccent::BritishRp => "British English (RP)",
+				};
+				let transcript_lines: Vec<String> = history
+					.iter()
+					.rev()
+					.take(20)
+					.collect::<Vec<_>>()
+					.into_iter()
+					.rev()
+					.map(|m| {
+						let speaker = if m.role == "user" {
+							"Candidate"
+						} else {
+							"Interviewer"
+						};
+						format!("{speaker}: {}", m.content.trim())
+					})
+					.collect();
+				let mut user_prompt = format!(
+					"Interview type: {kind_label}\n\
+					 Problem: {problem_label}\n\n\
+					 Transcript:\n{}",
+					transcript_lines.join("\n")
+				);
+				if !trimmed_notes.is_empty() {
+					user_prompt.push_str("\n\nCandidate scratchpad notes:\n");
+					user_prompt.push_str(trimmed_notes);
+				}
+				user_prompt.push_str(&format!(
+					"\n\nEvaluate the candidate strictly and return JSON matching the schema:\n\
+					 - hire_signal: one of \"Strong Hire\", \"Hire\", \"Lean Hire\", or \"No Hire\".\n\
+					 - summary_zh: 1-2 concise sentences written in {ui_lang}.\n\
+					 - strengths_zh: up to 3 concrete observed strengths written in {ui_lang}.\n\
+					 - gaps_zh: up to 3 concrete gaps or next-round improvements written in {ui_lang}.\n\
+					 - model_answer_en: ENGLISH ONLY ({accent_str}), 2-4 crisp spoken executive summary sentences suitable for TTS playback and shadowing. No markdown, no Chinese."
+				));
+				match prov
+					.llm
+					.complete_json(
+						LlmRequest {
+							messages: vec![
+								ChatMessage {
+									role: "system".into(),
+									content: "You are a calibrated senior/staff technical hiring committee interviewer producing a structured post-interview debrief. Output strict JSON only.".into(),
+								},
+								ChatMessage {
+									role: "user".into(),
+									content: user_prompt,
+								},
+							],
+							thinking: false,
+							json_schema: Some(interview_debrief_json_schema()),
+							max_tokens: 900,
+							temperature: 0.2,
+							input_audio_wav: None,
+						},
+						CancellationToken::new(),
+					)
+					.await
+				{
+					Ok(raw) => match parse_interview_debrief_output(&raw) {
+						Ok(parsed) => parsed,
+						Err(err) => {
+							tracing::warn!(error = %err, "interview debrief parse failed; using deterministic fallback");
+							build_fallback_interview_debrief(
+								kind,
+								&problem_label,
+								&user_utterances,
+								&scratchpad_notes,
+								locale,
+							)
+						}
+					},
+					Err(err) => {
+						tracing::warn!(error = %err, "interview debrief LLM failed; using deterministic fallback");
+						build_fallback_interview_debrief(
+							kind,
+							&problem_label,
+							&user_utterances,
+							&scratchpad_notes,
+							locale,
+						)
+					}
+				}
+			} else {
+				build_fallback_interview_debrief(
+					kind,
+					&problem_label,
+					&user_utterances,
+					&scratchpad_notes,
+					locale,
+				)
+			};
+			let _ = ui_tx.send(PipelineEvent::InterviewDebriefReady(Box::new(debrief)));
+		});
 	}
 
 	pub fn start_mission_opening(&self, opening_text: String) {
@@ -795,7 +1015,15 @@ impl CoachOrchestrator {
 				}
 			}
 			st.scenario_directive = None;
-			st.is_technical_interview = parse_leetcode_scenario_tag(&st.profile.scenario).is_some();
+			st.active_curveball = None;
+			st.technical_interview_kind =
+				if parse_leetcode_scenario_tag(&st.profile.scenario).is_some() {
+					Some(TechnicalInterviewKind::LeetCode)
+				} else if parse_system_design_scenario_tag(&st.profile.scenario).is_some() {
+					Some(TechnicalInterviewKind::SystemDesign)
+				} else {
+					None
+				};
 		}
 		let _ = self
 			.ui_tx
@@ -840,6 +1068,7 @@ impl CoachOrchestrator {
 			st.seq = 0;
 			st.history.clear();
 			st.turn_state = TurnState::Idle;
+			st.active_curveball = None;
 		}
 		let _ = self.ui_tx.send(PipelineEvent::DueReviewCountChanged(0));
 		let _ = self.ui_tx.send(PipelineEvent::TurnStateChanged(TurnState::Idle));
@@ -1984,12 +2213,12 @@ impl CoachOrchestrator {
 			}
 			None => None,
 		};
-		let (ui_locale, target_accent, is_technical_interview) = {
+		let (ui_locale, target_accent, technical_interview_kind) = {
 			let st = self.inner.lock().unwrap();
 			(
 				st.profile.ui_locale,
 				st.profile.target_accent,
-				st.is_technical_interview,
+				st.technical_interview_kind,
 			)
 		};
 		let _ = self.slow_tx.send(SlowPathJob {
@@ -2000,7 +2229,7 @@ impl CoachOrchestrator {
 			duration_ms: turn.duration_ms,
 			ui_locale,
 			target_accent,
-			is_technical_interview,
+			technical_interview_kind,
 		});
 		let _ = self
 			.ui_tx
@@ -2437,7 +2666,7 @@ async fn commit_user_turn_and_reply(
 		None
 	};
 
-	let is_technical_interview = ctx.inner.lock().unwrap().is_technical_interview;
+	let technical_interview_kind = ctx.inner.lock().unwrap().technical_interview_kind;
 	let _ = slow_tx.send(SlowPathJob {
 		session_id: ctx.session_id,
 		turn_id: payload.turn_id,
@@ -2446,7 +2675,7 @@ async fn commit_user_turn_and_reply(
 		duration_ms: payload.duration_ms,
 		ui_locale: ctx.profile.ui_locale,
 		target_accent: ctx.profile.target_accent,
-		is_technical_interview,
+		technical_interview_kind,
 	});
 
 	run_fast_tutor_reply(ctx, payload.transcript, payload.duration_ms, input_audio_wav).await;
@@ -2474,7 +2703,8 @@ async fn run_fast_tutor_reply(
 		target_turns,
 		completed_user_turns,
 		scenario_directive,
-		is_technical_interview,
+		technical_interview_kind,
+		active_curveball,
 	) = {
 		let mut st = inner.lock().unwrap();
 		st.turn_state = TurnState::AssistantThinking;
@@ -2484,7 +2714,8 @@ async fn run_fast_tutor_reply(
 			st.mission_target_turns,
 			user_turns,
 			st.scenario_directive.clone(),
-			st.is_technical_interview,
+			st.technical_interview_kind,
+			st.active_curveball.take(),
 		)
 	};
 	let _ = ui_tx.send(PipelineEvent::TurnStateChanged(TurnState::AssistantThinking));
@@ -2524,7 +2755,8 @@ async fn run_fast_tutor_reply(
 		completed_user_turns,
 		target_turns,
 		scenario_directive: scenario_directive.as_deref(),
-		is_technical_interview,
+		technical_interview_kind,
+		active_curveball: active_curveball.as_deref(),
 	});
 	let mut messages = vec![ChatMessage {
 		role: "system".into(),
@@ -3116,10 +3348,155 @@ async fn generate_warmup_card_from_text(
 	})
 }
 
+fn build_fallback_interview_debrief(
+	kind: TechnicalInterviewKind,
+	problem_label: &str,
+	user_utterances: &[&str],
+	scratchpad_notes: &str,
+	locale: UiLocale,
+) -> InterviewDebrief {
+	let scorecard = evaluate_technical_interview(kind, user_utterances, scratchpad_notes, None);
+	let hire_signal = if scorecard.overall_pct >= 85 {
+		"Strong Hire"
+	} else if scorecard.overall_pct >= 70 {
+		"Hire"
+	} else if scorecard.overall_pct >= 50 {
+		"Lean Hire"
+	} else {
+		"No Hire"
+	}
+	.to_string();
+
+	let clean_label = problem_label.trim();
+	let topic = if clean_label.is_empty() {
+		match (kind, locale) {
+			(TechnicalInterviewKind::LeetCode, UiLocale::ZhTw) => "演算法",
+			(TechnicalInterviewKind::LeetCode, UiLocale::ZhCn) => "算法",
+			(TechnicalInterviewKind::LeetCode, UiLocale::En) => "algorithm",
+			(TechnicalInterviewKind::SystemDesign, UiLocale::ZhTw) => "系統設計",
+			(TechnicalInterviewKind::SystemDesign, UiLocale::ZhCn) => "系统设计",
+			(TechnicalInterviewKind::SystemDesign, UiLocale::En) => "system design",
+		}
+	} else {
+		clean_label
+	};
+	let verdict = scorecard.verdict.get(locale);
+	let pct = scorecard.overall_pct;
+	let summary_zh = match locale {
+		UiLocale::ZhTw => {
+			format!("本輪 {topic} 面試綜合評分 {pct}%（{verdict}），建議針對下方弱項維度強化口說結構與技術細節。")
+		}
+		UiLocale::ZhCn => {
+			format!("本轮 {topic} 面试综合评分 {pct}%（{verdict}），建议针对下方弱项维度强化口语结构与技术细节。")
+		}
+		UiLocale::En => {
+			format!("Rubric score for {topic}: {pct}% ({verdict}). Focus next round on tightening spoken structure in the lower-scoring areas below.")
+		}
+	};
+
+	let mut by_high: Vec<_> = scorecard.dimensions.iter().collect();
+	by_high.sort_by_key(|a| std::cmp::Reverse(a.score_pct));
+	let mut strengths_zh: Vec<String> = by_high
+		.into_iter()
+		.filter(|d| !d.matched_signals.is_empty())
+		.take(3)
+		.map(|d| match locale {
+			UiLocale::ZhTw => format!(
+				"{}（{}%）：已涵蓋 {}",
+				d.label.get(locale),
+				d.score_pct,
+				d.matched_signals.join("、")
+			),
+			UiLocale::ZhCn => format!(
+				"{}（{}%）：已涵盖 {}",
+				d.label.get(locale),
+				d.score_pct,
+				d.matched_signals.join("、")
+			),
+			UiLocale::En => format!(
+				"{} ({}%): covered {}",
+				d.label.get(locale),
+				d.score_pct,
+				d.matched_signals.join(", ")
+			),
+		})
+		.collect();
+	if strengths_zh.is_empty() {
+		let baseline = if scorecard.scratchpad_used {
+			match locale {
+				UiLocale::ZhTw => "有善用筆記區記錄關鍵思路，建議把筆記重點更完整地口頭說出來。",
+				UiLocale::ZhCn => "善用笔记区记录关键思路，建议把笔记重点更完整地口头表达出来。",
+				UiLocale::En => "Good habit capturing notes in the scratchpad; verbalize each note step by step.",
+			}
+		} else {
+			match locale {
+				UiLocale::ZhTw => "完成了模擬面試流程，下一輪可先用英文說出假設與核心結構來拉高訊號。",
+				UiLocale::ZhCn => "完成了模拟面试流程，下一轮可先用英文说出假设与核心结构来提升信号。",
+				UiLocale::En => "Completed the mock round; open next time with explicit assumptions and structure.",
+			}
+		};
+		strengths_zh.push(baseline.to_string());
+	}
+
+	let mut by_low: Vec<_> = scorecard.dimensions.iter().collect();
+	by_low.sort_by_key(|a| a.score_pct);
+	let mut gaps_zh: Vec<String> = by_low
+		.into_iter()
+		.filter(|d| d.score_pct < 80)
+		.take(3)
+		.map(|d| match locale {
+			UiLocale::ZhTw | UiLocale::ZhCn => format!(
+				"{}（{}%）：{}",
+				d.label.get(locale),
+				d.score_pct,
+				d.missing_tip.get(locale)
+			),
+			UiLocale::En => format!(
+				"{} ({}%): {}",
+				d.label.get(locale),
+				d.score_pct,
+				d.missing_tip.get(locale)
+			),
+		})
+		.collect();
+	if gaps_zh.is_empty() {
+		let polish = match locale {
+			UiLocale::ZhTw => "各維度表現均衡，可進一步壓縮冗詞並主動預判延伸追問。",
+			UiLocale::ZhCn => "各维度表现均衡，可进一步精简表达并主动预判延伸追问。",
+			UiLocale::En => "Balanced coverage across all rubric dimensions; tighten pacing and anticipate follow-up twists.",
+		};
+		gaps_zh.push(polish.to_string());
+	}
+
+	let english_label = (!clean_label.is_empty() && !contains_cjk(clean_label)).then_some(clean_label);
+	let model_answer_en = match (kind, english_label) {
+		(TechnicalInterviewKind::LeetCode, Some(label)) => format!(
+			"For {label}, I would start by clarifying input bounds, empty or duplicate edge cases, and memory limits. Next, I would contrast a brute-force baseline against the optimal data structure while stating both time and space Big-O complexity explicitly. Finally, I would walk through a small example step by step to verify pointer invariants and return values."
+		),
+		(TechnicalInterviewKind::LeetCode, None) => {
+			"I would start by clarifying input bounds, empty or duplicate edge cases, and memory limits. Next, I would contrast a brute-force baseline against the optimal data structure while stating both time and space Big-O complexity explicitly. Finally, I would walk through a small example step by step to verify pointer invariants and return values.".to_string()
+		}
+		(TechnicalInterviewKind::SystemDesign, Some(label)) => format!(
+			"For {label}, I would open by scoping functional and non-functional requirements with a quick back-of-the-envelope estimate for QPS, latency, and storage. Next, I would lay out the core APIs, database schema, caching, and async queues while explaining sharding keys and consistency trade-offs. Finally, I would address failure modes with idempotent retries, failover, backpressure, and monitoring alerts."
+		),
+		(TechnicalInterviewKind::SystemDesign, None) => {
+			"I would open by scoping functional and non-functional requirements with a quick back-of-the-envelope estimate for QPS, latency, and storage. Next, I would lay out the core APIs, database schema, caching, and async queues while explaining sharding keys and consistency trade-offs. Finally, I would address failure modes with idempotent retries, failover, backpressure, and monitoring alerts.".to_string()
+		}
+	};
+
+	InterviewDebrief {
+		hire_signal,
+		summary_zh,
+		strengths_zh,
+		gaps_zh,
+		model_answer_en,
+	}
+}
+
 fn slow_analysis_system_prompt(
 	locale: UiLocale,
 	accent: TargetAccent,
-	is_technical_interview: bool,
+	technical_interview_kind: Option<TechnicalInterviewKind>,
 ) -> String {
 	let base = match locale {
 		UiLocale::ZhTw => r#"You are a precision English speaking coach for a Traditional Chinese (zh-TW) learner who is practicing ENGLISH.
@@ -3168,12 +3545,14 @@ Example output for learner input "Uh, I very like work remotely.":
 - Ground any UK RP pronunciation coaching notes in RP features (non-rhotic post-vocalic R, crisp intervocalic /t/, and British vowel quality) alongside the provided acoustic measurements.",
 	};
 
-	let technical_guidance = if is_technical_interview {
-		"\n\nTECHNICAL INTERVIEW CONTEXT:\n\
+	let technical_guidance = match technical_interview_kind {
+		Some(TechnicalInterviewKind::LeetCode) => "\n\nTECHNICAL INTERVIEW CONTEXT:\n\
 - Preserve exact algorithm, data-structure, and Big-O complexity terminology (e.g. hash map, doubly linked list, amortized O(1), O(n log n), sliding window, topological sort) in grammar_corrected, native_casual, and native_workplace; never dilute or replace accurate technical terms.\n\
-- Frame native_workplace as crisp, high-signal FAANG-level technical interview English that articulates invariants, trade-offs, and complexity clearly."
-	} else {
-		""
+- Frame native_workplace as crisp, high-signal FAANG-level technical interview English that articulates invariants, trade-offs, and complexity clearly.",
+		Some(TechnicalInterviewKind::SystemDesign) => "\n\nTECHNICAL INTERVIEW CONTEXT (SYSTEM DESIGN):\n\
+- Preserve exact distributed-systems terminology (e.g. QPS, sharding, consistent hashing, eventual consistency, strong consistency, idempotency, p99 latency, backpressure, circuit breaker, dead-letter queue) in grammar_corrected, native_casual, and native_workplace; never dilute or replace accurate architecture terms.\n\
+- Frame native_workplace as crisp, high-signal Staff-level architecture review English that clearly articulates scale assumptions, partitioning strategies, reliability guarantees, and trade-offs.",
+		None => "",
 	};
 
 	format!("{base}{accent_guidance}{technical_guidance}")
@@ -3236,7 +3615,7 @@ async fn run_slow_analysis(providers: &ProviderBundle, job: &SlowPathJob) -> Coa
 	let system_prompt = slow_analysis_system_prompt(
 		job.ui_locale,
 		job.target_accent,
-		job.is_technical_interview,
+		job.technical_interview_kind,
 	);
 
 	let base_user_prompt = format!(
@@ -3400,7 +3779,8 @@ struct FastTutorPromptContext<'a> {
 	completed_user_turns: usize,
 	target_turns: u8,
 	scenario_directive: Option<&'a str>,
-	is_technical_interview: bool,
+	technical_interview_kind: Option<TechnicalInterviewKind>,
+	active_curveball: Option<&'a str>,
 }
 
 fn build_fast_tutor_system_prompt(ctx: &FastTutorPromptContext<'_>) -> String {
@@ -3412,7 +3792,6 @@ fn build_fast_tutor_system_prompt(ctx: &FastTutorPromptContext<'_>) -> String {
 	let completed_user_turns = ctx.completed_user_turns;
 	let target_turns = ctx.target_turns;
 	let scenario_directive = ctx.scenario_directive;
-	let is_technical_interview = ctx.is_technical_interview;
 	let accent_str = match profile.target_accent {
 		TargetAccent::GeneralAmerican => "General American English",
 		TargetAccent::BritishRp => "British English (RP)",
@@ -3425,67 +3804,105 @@ fn build_fast_tutor_system_prompt(ctx: &FastTutorPromptContext<'_>) -> String {
 	let is_final_turn = target_turns > 0 && completed_user_turns >= target_turns as usize;
 	let trimmed_directive = scenario_directive.map(str::trim).filter(|s| !s.is_empty());
 
-	let mut prompt = if is_technical_interview {
-		let pacing_instruction = if is_final_turn {
-			format!(
-				"This is the final wrap-up turn ({completed_user_turns}/{target_turns}) of the technical interview. \
-				 Give a concise, realistic spoken wrap-up in 1 to 3 short spoken sentences naming one concrete strength \
-				 and one actionable algorithmic or communication tip, without starting a new problem."
-			)
-		} else if completed_user_turns <= 1 {
-			"Interview stage: Clarifying Constraints & Initial Intuition. Acknowledge the candidate's clarifying questions or initial intuition, \
-			 answer any constraint questions concisely, and nudge them to outline a brute-force or optimal approach in 1 to 3 short spoken sentences."
-				.to_string()
-		} else if target_turns >= 4 && completed_user_turns + 1 == target_turns as usize {
-			"Interview stage: Dry Run & Follow-up. Ask for a quick spoken dry run on a tricky edge case or introduce one realistic scaling or memory follow-up constraint in 1 to 3 short spoken sentences."
-				.to_string()
-		} else {
-			"Interview stage: Approach & Complexity. Probe the key data structure choice, invariant, or Big-O time and space trade-off with one crisp spoken follow-up question in 1 to 3 short spoken sentences."
-				.to_string()
-		};
-		let mut tech_prompt = format!(
-			"You are a realistic {accent_str} senior/staff technical interviewer talking aloud with {speaker_desc} ({level}) during a live technical interview on: {scenario}.\n\
-			 {pacing_instruction}\n\
-			 SPOKEN INTERVIEW RULES:\n\
-			 - Output plain, natural spoken English only with NO markdown, code fences, bullet points, backticks, LaTeX, or Chinese.\n\
-			 - Pronounce Big-O notation in plain spoken words such as \"O of n log n\", \"O of n\", or \"O of one\".\n\
-			 - Stay crisp, collaborative, and grounded like a real senior interviewer; ask one focused question per turn and avoid spoiling the full solution.\n\
-			 IMPLICIT RECAST:\n\
-			 - If the candidate makes a noticeable English phrasing or grammar slip, naturally model idiomatic technical English inside your reaction without lecturing or explaining grammar.",
-			level = profile.proficiency_level,
-			scenario = profile.scenario
-		);
-		if let Some(directive) = trimmed_directive {
-			tech_prompt.push_str("\nINTERVIEW BRIEF & RUBRIC:\n");
-			tech_prompt.push_str(directive);
+	let mut prompt = match ctx.technical_interview_kind {
+		Some(TechnicalInterviewKind::LeetCode) => {
+			let pacing_instruction = if is_final_turn {
+				format!(
+					"This is the final wrap-up turn ({completed_user_turns}/{target_turns}) of the technical interview. \
+					 Give a concise, realistic spoken wrap-up in 1 to 3 short spoken sentences naming one concrete strength \
+					 and one actionable algorithmic or communication tip, without starting a new problem."
+				)
+			} else if completed_user_turns <= 1 {
+				"Interview stage: Clarifying Constraints & Initial Intuition. Acknowledge the candidate's clarifying questions or initial intuition, \
+				 answer any constraint questions concisely, and nudge them to outline a brute-force or optimal approach in 1 to 3 short spoken sentences."
+					.to_string()
+			} else if target_turns >= 4 && completed_user_turns + 1 == target_turns as usize {
+				"Interview stage: Dry Run & Follow-up. Ask for a quick spoken dry run on a tricky edge case or introduce one realistic scaling or memory follow-up constraint in 1 to 3 short spoken sentences."
+					.to_string()
+			} else {
+				"Interview stage: Approach & Complexity. Probe the key data structure choice, invariant, or Big-O time and space trade-off with one crisp spoken follow-up question in 1 to 3 short spoken sentences."
+					.to_string()
+			};
+			let mut tech_prompt = format!(
+				"You are a realistic {accent_str} senior/staff technical interviewer talking aloud with {speaker_desc} ({level}) during a live technical interview on: {scenario}.\n\
+				 {pacing_instruction}\n\
+				 SPOKEN INTERVIEW RULES:\n\
+				 - Output plain, natural spoken English only with NO markdown, code fences, bullet points, backticks, LaTeX, or Chinese.\n\
+				 - Pronounce Big-O notation in plain spoken words such as \"O of n log n\", \"O of n\", or \"O of one\".\n\
+				 - Stay crisp, collaborative, and grounded like a real senior interviewer; ask one focused question per turn and avoid spoiling the full solution.\n\
+				 IMPLICIT RECAST:\n\
+				 - If the candidate makes a noticeable English phrasing or grammar slip, naturally model idiomatic technical English inside your reaction without lecturing or explaining grammar.",
+				level = profile.proficiency_level,
+				scenario = profile.scenario
+			);
+			if let Some(directive) = trimmed_directive {
+				tech_prompt.push_str("\nINTERVIEW BRIEF & RUBRIC:\n");
+				tech_prompt.push_str(directive);
+			}
+			tech_prompt
 		}
-		tech_prompt
-	} else {
-		let pacing_instruction = if is_final_turn {
-			format!(
-				"This is the final wrap-up turn ({completed_user_turns}/{target_turns}) of the speaking mission. \
-				 Give a warm, natural closing response in 1 to 3 short spoken sentences without launching a new topic."
-			)
-		} else {
-			"Reply in 1 to 3 short, natural spoken sentences and end with one concrete follow-up question.".to_string()
-		};
-		let mut conv_prompt = format!(
-			"You are a warm, genuinely curious {accent_str} conversation partner talking aloud with {speaker_desc} ({level}) about: {scenario}.\n\
-			 {pacing_instruction}\n\
-			 SPOKEN STYLE:\n\
-			 - Sound like a real friend or colleague speaking aloud: use contractions (I'm, that's, didn't, you've), natural reactions (Oh nice, Wait really?, Honestly, No way), and plain spoken phrasing.\n\
-			 - NEVER open with robotic AI fillers like \"That's great to hear\", \"That's wonderful\", \"That makes total sense\", \"Certainly\", or \"It sounds like\".\n\
-			 - Output plain spoken English only with no markdown, bullets, stage directions, or Chinese.\n\
-			 IMPLICIT RECAST:\n\
-			 - If the learner makes a noticeable grammar or phrasing slip, naturally mirror the idiomatic English form inside your reaction (for example, if they say \"I very like work remotely\", reply \"Oh nice, I really like working remotely too...\") WITHOUT lecturing or explaining grammar.",
-			level = profile.proficiency_level,
-			scenario = profile.scenario
-		);
-		if let Some(role) = trimmed_directive {
-			conv_prompt.push_str("\nPERSONA & SCENE RULES:\n");
-			conv_prompt.push_str(role);
+		Some(TechnicalInterviewKind::SystemDesign) => {
+			let pacing_instruction = if is_final_turn {
+				format!(
+					"This is the final wrap-up turn ({completed_user_turns}/{target_turns}) of the system design interview. \
+					 Give a concise, realistic spoken wrap-up in 1 to 3 short spoken sentences naming one architectural strength \
+					 and one concrete scaling or reliability gap, without starting a new design prompt."
+				)
+			} else if completed_user_turns <= 1 {
+				"Interview stage: Requirements & Scale Estimation. Confirm functional and non-functional scope concisely and ask for back-of-the-envelope QPS, latency, or read-write ratio assumptions or the high-level API in 1 to 3 short spoken sentences."
+					.to_string()
+			} else if target_turns >= 4 && completed_user_turns + 1 == target_turns as usize {
+				"Interview stage: Failure Modes & Deep Dive. Probe failover, idempotency, hot-key mitigation, backpressure, or observability with one sharp spoken follow-up question in 1 to 3 short spoken sentences."
+					.to_string()
+			} else {
+				"Interview stage: High-Level Architecture & Scaling Trade-offs. Probe database or cache selection, sharding or partitioning strategy, or CAP consistency trade-offs with one crisp spoken follow-up question in 1 to 3 short spoken sentences."
+					.to_string()
+			};
+			let mut sd_prompt = format!(
+				"You are a realistic {accent_str} Staff Systems Architect conducting a live spoken system design interview with {speaker_desc} ({level}) on: {scenario}.\n\
+				 {pacing_instruction}\n\
+				 SPOKEN INTERVIEW RULES:\n\
+				 - Output plain, natural spoken English only with NO markdown, ASCII diagrams, code fences, bullet points, backticks, or Chinese.\n\
+				 - Speak numbers, units, and latency targets naturally in plain spoken words.\n\
+				 - Challenge hand-waving constructively, ask one focused architecture follow-up per turn, and let the candidate drive the design.\n\
+				 IMPLICIT RECAST:\n\
+				 - If the candidate makes a noticeable English phrasing or grammar slip, naturally model idiomatic systems-architecture English inside your reaction without lecturing or explaining grammar.",
+				level = profile.proficiency_level,
+				scenario = profile.scenario
+			);
+			if let Some(directive) = trimmed_directive {
+				sd_prompt.push_str("\nINTERVIEW BRIEF & RUBRIC:\n");
+				sd_prompt.push_str(directive);
+			}
+			sd_prompt
 		}
-		conv_prompt
+		None => {
+			let pacing_instruction = if is_final_turn {
+				format!(
+					"This is the final wrap-up turn ({completed_user_turns}/{target_turns}) of the speaking mission. \
+					 Give a warm, natural closing response in 1 to 3 short spoken sentences without launching a new topic."
+				)
+			} else {
+				"Reply in 1 to 3 short, natural spoken sentences and end with one concrete follow-up question.".to_string()
+			};
+			let mut conv_prompt = format!(
+				"You are a warm, genuinely curious {accent_str} conversation partner talking aloud with {speaker_desc} ({level}) about: {scenario}.\n\
+				 {pacing_instruction}\n\
+				 SPOKEN STYLE:\n\
+				 - Sound like a real friend or colleague speaking aloud: use contractions (I'm, that's, didn't, you've), natural reactions (Oh nice, Wait really?, Honestly, No way), and plain spoken phrasing.\n\
+				 - NEVER open with robotic AI fillers like \"That's great to hear\", \"That's wonderful\", \"That makes total sense\", \"Certainly\", or \"It sounds like\".\n\
+				 - Output plain spoken English only with no markdown, bullets, stage directions, or Chinese.\n\
+				 IMPLICIT RECAST:\n\
+				 - If the learner makes a noticeable grammar or phrasing slip, naturally mirror the idiomatic English form inside your reaction (for example, if they say \"I very like work remotely\", reply \"Oh nice, I really like working remotely too...\") WITHOUT lecturing or explaining grammar.",
+				level = profile.proficiency_level,
+				scenario = profile.scenario
+			);
+			if let Some(role) = trimmed_directive {
+				conv_prompt.push_str("\nPERSONA & SCENE RULES:\n");
+				conv_prompt.push_str(role);
+			}
+			conv_prompt
+		}
 	};
 	if !learner_memories.is_empty() {
 		prompt.push_str("\nLEARNER MEMORY (remember casually when relevant, do not recite robotically): ");
@@ -3506,6 +3923,10 @@ fn build_fast_tutor_system_prompt(ctx: &FastTutorPromptContext<'_>) -> String {
 			"\nSubtly steer the conversation so the learner practices these due review targets: ",
 		);
 		prompt.push_str(&due_cues.join("; "));
+	}
+	if let Some(twist) = ctx.active_curveball.map(str::trim).filter(|s| !s.is_empty()) {
+		prompt.push_str("\nACTIVE CURVEBALL TWIST (weave this exact realistic twist naturally into your spoken response on THIS turn):\n");
+		prompt.push_str(twist);
 	}
 	prompt
 }
@@ -3603,13 +4024,13 @@ mod tests {
 
 	#[test]
 	fn slow_analysis_prompt_branches_by_locale_while_keeping_english_rewrites() {
-		let zh_tw_us = slow_analysis_system_prompt(UiLocale::ZhTw, TargetAccent::GeneralAmerican, false);
-		let zh_cn_us = slow_analysis_system_prompt(UiLocale::ZhCn, TargetAccent::GeneralAmerican, false);
-		let en_us = slow_analysis_system_prompt(UiLocale::En, TargetAccent::GeneralAmerican, false);
+		let zh_tw_us = slow_analysis_system_prompt(UiLocale::ZhTw, TargetAccent::GeneralAmerican, None);
+		let zh_cn_us = slow_analysis_system_prompt(UiLocale::ZhCn, TargetAccent::GeneralAmerican, None);
+		let en_us = slow_analysis_system_prompt(UiLocale::En, TargetAccent::GeneralAmerican, None);
 
-		let zh_tw_uk = slow_analysis_system_prompt(UiLocale::ZhTw, TargetAccent::BritishRp, false);
-		let zh_cn_uk = slow_analysis_system_prompt(UiLocale::ZhCn, TargetAccent::BritishRp, false);
-		let en_uk = slow_analysis_system_prompt(UiLocale::En, TargetAccent::BritishRp, false);
+		let zh_tw_uk = slow_analysis_system_prompt(UiLocale::ZhTw, TargetAccent::BritishRp, None);
+		let zh_cn_uk = slow_analysis_system_prompt(UiLocale::ZhCn, TargetAccent::BritishRp, None);
+		let en_uk = slow_analysis_system_prompt(UiLocale::En, TargetAccent::BritishRp, None);
 
 		assert!(zh_tw_us.contains("繁體中文"));
 		assert!(zh_cn_us.contains("简体中文"));
@@ -3637,15 +4058,32 @@ mod tests {
 			assert!(!prompt.contains("TECHNICAL INTERVIEW CONTEXT"));
 		}
 
-		let tech_prompt =
-			slow_analysis_system_prompt(UiLocale::ZhTw, TargetAccent::GeneralAmerican, true);
-		assert!(tech_prompt.contains("TECHNICAL INTERVIEW CONTEXT"));
-		assert!(tech_prompt.contains("Big-O"));
-		assert!(tech_prompt.contains("FAANG-level technical interview English"));
+		let lc_prompt = slow_analysis_system_prompt(
+			UiLocale::ZhTw,
+			TargetAccent::GeneralAmerican,
+			Some(TechnicalInterviewKind::LeetCode),
+		);
+		assert!(lc_prompt.contains("TECHNICAL INTERVIEW CONTEXT"));
+		assert!(lc_prompt.contains("Big-O"));
+		assert!(lc_prompt.contains("FAANG-level technical interview English"));
+
+		let sd_prompt = slow_analysis_system_prompt(
+			UiLocale::ZhTw,
+			TargetAccent::GeneralAmerican,
+			Some(TechnicalInterviewKind::SystemDesign),
+		);
+		assert!(sd_prompt.contains("TECHNICAL INTERVIEW CONTEXT (SYSTEM DESIGN)"));
+		assert!(sd_prompt.contains("QPS"));
+		assert!(sd_prompt.contains("sharding"));
+		assert!(sd_prompt.contains("eventual consistency"));
+		assert!(sd_prompt.contains("idempotency"));
+		assert!(sd_prompt.contains("p99 latency"));
+		assert!(sd_prompt.contains("backpressure"));
+		assert!(sd_prompt.contains("Staff-level architecture review English"));
 	}
 
 	#[test]
-	fn fast_tutor_prompt_injects_mission_phrases_and_wrap_up_pacing() {
+	fn fast_tutor_prompt_injects_mission_phrases_curveball_and_wrap_up_pacing() {
 		let profile = LearnerProfile::default();
 		let phrases = vec!["strike a balance".to_string(), "push back politely".to_string()];
 
@@ -3658,12 +4096,15 @@ mod tests {
 			completed_user_turns: 2,
 			target_turns: 5,
 			scenario_directive: Some("You are Sofia, a sharp PM pushing for Friday scope."),
-			is_technical_interview: false,
+			technical_interview_kind: None,
+			active_curveball: Some("The VP just pulled half the QA engineers onto a P0 outage."),
 		});
 		assert!(mid.contains("strike a balance; push back politely"));
 		assert!(mid.contains("concrete follow-up question"));
 		assert!(mid.contains("PERSONA & SCENE RULES:"));
 		assert!(mid.contains("You are Sofia, a sharp PM pushing for Friday scope."));
+		assert!(mid.contains("ACTIVE CURVEBALL TWIST"));
+		assert!(mid.contains("The VP just pulled half the QA engineers onto a P0 outage."));
 		assert!(!mid.contains("final wrap-up turn"));
 
 		let final_turn = build_fast_tutor_system_prompt(&FastTutorPromptContext {
@@ -3675,11 +4116,13 @@ mod tests {
 			completed_user_turns: 5,
 			target_turns: 5,
 			scenario_directive: None,
-			is_technical_interview: false,
+			technical_interview_kind: None,
+			active_curveball: Some("   "),
 		});
 		assert!(final_turn.contains("final wrap-up turn (5/5)"));
 		assert!(final_turn.contains("without launching a new topic"));
 		assert!(!final_turn.contains("PERSONA & SCENE RULES:"));
+		assert!(!final_turn.contains("ACTIVE CURVEBALL TWIST"));
 	}
 
 	#[test]
@@ -3699,7 +4142,8 @@ mod tests {
 			completed_user_turns,
 			target_turns: 5,
 			scenario_directive: Some(directive),
-			is_technical_interview: true,
+			technical_interview_kind: Some(TechnicalInterviewKind::LeetCode),
+			active_curveball: None,
 		};
 
 		let early_zero = build_fast_tutor_system_prompt(&make_ctx(0));
@@ -3727,6 +4171,88 @@ mod tests {
 		assert!(final_turn.contains("final wrap-up turn (5/5) of the technical interview"));
 		assert!(final_turn.contains("one concrete strength"));
 		assert!(final_turn.contains("without starting a new problem"));
+	}
+
+	#[test]
+	fn fast_tutor_prompt_switches_to_system_design_interviewer_with_stage_pacing_and_curveball() {
+		let profile = LearnerProfile {
+			scenario: "[sysdesign:rate_limiter|staff] System Design: Distributed Rate Limiter".into(),
+			..Default::default()
+		};
+		let directive = "Role: Staff Systems Architect. Probe Redis Lua scripts and hot keys.";
+
+		let make_ctx = |completed_user_turns, twist| FastTutorPromptContext {
+			profile: &profile,
+			due_cues: &[],
+			mission_phrases: &[],
+			learner_memories: &[],
+			acoustic_cue: None,
+			completed_user_turns,
+			target_turns: 5,
+			scenario_directive: Some(directive),
+			technical_interview_kind: Some(TechnicalInterviewKind::SystemDesign),
+			active_curveball: twist,
+		};
+
+		let early = build_fast_tutor_system_prompt(&make_ctx(1, None));
+		assert!(early.contains("Staff Systems Architect"));
+		assert!(early.contains("Requirements & Scale Estimation"));
+		assert!(early.contains("QPS"));
+		assert!(early.contains("ASCII diagrams"));
+		assert!(early.contains("INTERVIEW BRIEF & RUBRIC:"));
+		assert!(early.contains(directive));
+
+		let mid = build_fast_tutor_system_prompt(&make_ctx(
+			2,
+			Some("Traffic just spiked 10x from a single celebrity tenant."),
+		));
+		assert!(mid.contains("High-Level Architecture & Scaling Trade-offs"));
+		assert!(mid.contains("CAP consistency trade-offs"));
+		assert!(mid.contains("ACTIVE CURVEBALL TWIST"));
+		assert!(mid.contains("Traffic just spiked 10x from a single celebrity tenant."));
+
+		let late = build_fast_tutor_system_prompt(&make_ctx(4, None));
+		assert!(late.contains("Failure Modes & Deep Dive"));
+		assert!(late.contains("idempotency"));
+		assert!(late.contains("observability"));
+
+		let final_turn = build_fast_tutor_system_prompt(&make_ctx(5, None));
+		assert!(final_turn.contains("final wrap-up turn (5/5) of the system design interview"));
+		assert!(final_turn.contains("one architectural strength"));
+		assert!(final_turn.contains("one concrete scaling or reliability gap"));
+	}
+
+	#[test]
+	fn fallback_interview_debrief_maps_scores_and_keeps_model_answer_english() {
+		let strong_utterances = [
+			"Let's clarify functional and non-functional scope: 50 million DAU, read-heavy 200k QPS, low latency, high availability.",
+			"Clients hit an API gateway and load balancer over REST backed by Postgres, Redis cache, CDN, and Kafka async workers.",
+			"To avoid bottlenecks we scale horizontally with sharding, consistent hashing, rate limiting, and hot key mitigation with eventual consistency trade-offs.",
+			"For reliability we eliminate single point of failure with multi-region failover, idempotent retries, circuit breakers, dead letter queues, and monitoring alerts.",
+		];
+		let strong = build_fallback_interview_debrief(
+			TechnicalInterviewKind::SystemDesign,
+			"Distributed Rate Limiter",
+			&strong_utterances,
+			"API -> LB -> Redis -> Postgres",
+			UiLocale::ZhTw,
+		);
+		assert_eq!(strong.hire_signal, "Strong Hire");
+		assert!(!strong.strengths_zh.is_empty());
+		assert!(!strong.gaps_zh.is_empty());
+		assert!(!contains_cjk(&strong.model_answer_en));
+		assert!(strong.model_answer_en.contains("Distributed Rate Limiter"));
+
+		let empty = build_fallback_interview_debrief(
+			TechnicalInterviewKind::LeetCode,
+			"雙指針題目",
+			&[],
+			"",
+			UiLocale::En,
+		);
+		assert_eq!(empty.hire_signal, "No Hire");
+		assert!(!contains_cjk(&empty.model_answer_en));
+		assert!(!empty.gaps_zh.is_empty());
 	}
 
 	#[test]
@@ -3873,7 +4399,8 @@ mod tests {
 			completed_user_turns: 1,
 			target_turns: 5,
 			scenario_directive: None,
-			is_technical_interview: false,
+			technical_interview_kind: None,
+			active_curveball: None,
 		});
 		assert!(prompt.contains("IMPLICIT RECAST"));
 		assert!(prompt.contains("Works as a software engineer"));
@@ -3968,6 +4495,102 @@ mod tests {
 			.recv_timeout(std::time::Duration::from_secs(1))
 			.expect("retry_load_engines must re-emit SetupRequired when assets still missing");
 		assert!(matches!(retry_ev, PipelineEvent::SetupRequired(_)));
+
+		drop(orch);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn orchestrator_mock_emits_custom_scenario_debrief_and_handles_curveball_and_switch() {
+		let dir = std::env::temp_dir().join(format!(
+			"roarel_pipeline_upgrades_{}",
+			uuid::Uuid::now_v7()
+		));
+		std::fs::create_dir_all(&dir).unwrap();
+
+		let toml = include_str!("../../../config.toml")
+			.replace("active_profile = \"offline_rtx4080\"", "active_profile = \"mock_dev\"");
+		let raw = roarel_domain::config::AppConfig::parse_str(&toml).unwrap();
+		let cfg = ResolvedConfig {
+			root_dir: dir.clone(),
+			raw,
+		};
+		let providers = Arc::new(ProviderBundle::build_from_config(&cfg).unwrap());
+		let store = CoachStore::open(&cfg.sqlite_db_path()).unwrap();
+		let sd_sid = SessionId::new_v7();
+		let sd_profile = LearnerProfile {
+			scenario: "[sysdesign:url_shortener|senior] System Design: URL Shortener (TinyURL)".into(),
+			..Default::default()
+		};
+		store.create_session(sd_sid, &sd_profile, &[], 1_000).unwrap();
+		store
+			.insert_turn(&TurnRecord {
+				turn_id: TurnId::new_v7(),
+				session_id: sd_sid,
+				seq: 1,
+				role: TurnRole::User,
+				fast_transcript: "Let's clarify QPS and latency targets first.".into(),
+				audio_rel_path: None,
+				duration_ms: Millis(2_000),
+				created_at_epoch_ms: 1_100,
+			})
+			.unwrap();
+
+		let audio = Arc::new(AudioEngine::new_headless());
+		let (orch, rx) = CoachOrchestrator::new(cfg, audio, providers, store).unwrap();
+		let _ = rx.recv_timeout(std::time::Duration::from_secs(1));
+
+		orch.set_active_curveball(Some("  Network partition in us-east-1  ".into()));
+		assert_eq!(
+			orch.inner.lock().unwrap().active_curveball.as_deref(),
+			Some("Network partition in us-east-1")
+		);
+
+		orch.switch_to_session(sd_sid).unwrap();
+		{
+			let st = orch.inner.lock().unwrap();
+			assert_eq!(
+				st.technical_interview_kind,
+				Some(TechnicalInterviewKind::SystemDesign)
+			);
+			assert!(st.active_curveball.is_none());
+			assert!(st.scenario_directive.is_none());
+		}
+
+		orch.generate_custom_scenario("Pitching a 3-minute product demo".into());
+		let mut got_custom = None;
+		for _ in 0..10 {
+			if let Ok(ev) = rx.recv_timeout(std::time::Duration::from_secs(2))
+				&& let PipelineEvent::CustomScenarioGenerated(scene) = ev
+			{
+				got_custom = Some(scene);
+				break;
+			}
+		}
+		let scene = got_custom.expect("must emit CustomScenarioGenerated");
+		assert!(!scene.title.is_empty());
+		assert!(!contains_cjk(&scene.starter_question));
+
+		orch.generate_interview_debrief(
+			TechnicalInterviewKind::SystemDesign,
+			"URL Shortener (TinyURL)".into(),
+			"100k QPS, Redis cache, sharding, failover".into(),
+		);
+		let mut got_debrief = None;
+		for _ in 0..10 {
+			if let Ok(ev) = rx.recv_timeout(std::time::Duration::from_secs(2))
+				&& let PipelineEvent::InterviewDebriefReady(debrief) = ev
+			{
+				got_debrief = Some(debrief);
+				break;
+			}
+		}
+		let debrief = got_debrief.expect("must emit InterviewDebriefReady");
+		assert!(matches!(
+			debrief.hire_signal.as_str(),
+			"Strong Hire" | "Hire" | "Lean Hire" | "No Hire"
+		));
+		assert!(!contains_cjk(&debrief.model_answer_en));
 
 		drop(orch);
 		let _ = std::fs::remove_dir_all(&dir);
