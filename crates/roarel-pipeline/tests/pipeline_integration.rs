@@ -1,6 +1,6 @@
 use roarel_pipeline::pipeline::{CoachOrchestrator, PipelineEvent};
 use roarel_audio::engine::AudioEngine;
-use roarel_domain::config::{AppConfig, ResolvedConfig, UiLocale};
+use roarel_domain::config::{AppConfig, ResolvedConfig, TargetAccent, UiLocale};
 use roarel_domain::fsrs::FsrsRating;
 use roarel_domain::models::{AnalysisStatus, TurnRole};
 use roarel_domain::turn_fsm::{TurnControlMode, TurnState};
@@ -974,5 +974,134 @@ fn reopening_db_with_legacy_empty_sessions_prunes_them_on_startup() {
 
 	drop(orch);
 	drop(reopened);
+	let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn course_drill_capture_scores_persists_replays_and_resets_by_accent() {
+	let (root, cfg, audio, orch, rx) = spawn_test_orchestrator("coach_course_drill");
+
+	while rx.try_recv().is_ok() {}
+
+	orch.start_course_drill_capture("us_u0_d1".into(), TargetAccent::GeneralAmerican);
+	orch.cancel_course_drill_capture();
+	let mut saw_cancel_true = false;
+	let mut saw_cancel_false = false;
+	let cancel_deadline = Instant::now() + Duration::from_secs(1);
+	while Instant::now() < cancel_deadline && !(saw_cancel_true && saw_cancel_false) {
+		if let Ok(ev) = rx.recv_timeout(Duration::from_millis(20)) {
+			match ev {
+				PipelineEvent::CourseDrillListeningChanged(true) => saw_cancel_true = true,
+				PipelineEvent::CourseDrillListeningChanged(false) => saw_cancel_false = true,
+				_ => {}
+			}
+		}
+	}
+	assert!(saw_cancel_true && saw_cancel_false);
+	assert!(orch.list_course_progress().is_empty());
+
+	orch.start_course_drill_capture("us_u0_d1".into(), TargetAccent::GeneralAmerican);
+	let sr = 16_000usize;
+	let synth: Vec<f32> = (0..sr)
+		.map(|i| {
+			let t = i as f32 / sr as f32;
+			(2.0 * std::f32::consts::PI * 200.0 * t).sin() * 0.15
+		})
+		.collect();
+	audio.push_synthetic_capture_16k(&synth);
+	orch.finish_course_drill_capture();
+
+	let mut saw_listening_true = false;
+	let mut saw_listening_false = false;
+	let mut completed = None;
+	let mut saw_user_turn = false;
+
+	let deadline = Instant::now() + Duration::from_secs(5);
+	while Instant::now() < deadline
+		&& !(saw_listening_true && saw_listening_false && completed.is_some())
+	{
+		if let Ok(ev) = rx.recv_timeout(Duration::from_millis(50)) {
+			match ev {
+				PipelineEvent::CourseDrillListeningChanged(true) => saw_listening_true = true,
+				PipelineEvent::CourseDrillListeningChanged(false) => saw_listening_false = true,
+				PipelineEvent::CourseDrillCompleted(outcome) => completed = Some(*outcome),
+				PipelineEvent::UserTurnCommitted(_) => saw_user_turn = true,
+				_ => {}
+			}
+		}
+	}
+
+	assert!(
+		saw_listening_true,
+		"must emit CourseDrillListeningChanged(true)"
+	);
+	assert!(
+		saw_listening_false,
+		"must emit CourseDrillListeningChanged(false)"
+	);
+	assert!(
+		!saw_user_turn,
+		"course drill capture must not emit UserTurnCommitted"
+	);
+
+	let outcome = completed.expect("must emit CourseDrillCompleted");
+	assert_eq!(outcome.drill_id, "us_u0_d1");
+	assert_eq!(outcome.unit_id, "us_u0_diagnostic");
+	assert_eq!(outcome.accent, TargetAccent::GeneralAmerican);
+	assert!(!outcome.target_text.is_empty());
+	assert!(!outcome.observed_text.is_empty());
+	assert!(!outcome.words.is_empty(), "must include scored word timings");
+	assert!(outcome.prosody.is_some(), "must include extracted prosody");
+	assert_eq!(outcome.progress.drill_id, "us_u0_d1");
+	assert_eq!(outcome.progress.accent, TargetAccent::GeneralAmerican);
+	assert_eq!(outcome.progress.unit_id, "us_u0_diagnostic");
+	assert_eq!(outcome.progress.attempts, 1);
+
+	let persisted = orch.list_course_progress();
+	assert_eq!(persisted.len(), 1);
+	assert_eq!(persisted[0].drill_id, "us_u0_d1");
+	assert_eq!(persisted[0].accent, TargetAccent::GeneralAmerican);
+	assert_eq!(persisted[0].attempts, 1);
+
+	assert!(
+		orch.replay_last_course_drill(),
+		"replay_last_course_drill must return true after a scored attempt"
+	);
+	assert!(
+		audio.is_playing(),
+		"replay_last_course_drill must enqueue attempt audio for playback"
+	);
+
+	assert_eq!(
+		orch.reset_course_progress(TargetAccent::BritishRp),
+		0,
+		"resetting BritishRp must not remove GeneralAmerican progress"
+	);
+	assert_eq!(
+		orch.list_course_progress().len(),
+		1,
+		"GeneralAmerican progress must remain after resetting BritishRp"
+	);
+
+	assert_eq!(
+		orch.reset_course_progress(TargetAccent::GeneralAmerican),
+		1,
+		"resetting GeneralAmerican must delete persisted US course progress"
+	);
+	assert!(
+		orch.list_course_progress().is_empty(),
+		"course progress must be empty after resetting GeneralAmerican"
+	);
+
+	let turns = CoachStore::open(&cfg.sqlite_db_path())
+		.unwrap()
+		.list_turns(orch.active_session_id())
+		.unwrap();
+	assert!(
+		turns.is_empty(),
+		"course drill must not add any chat turns to storage"
+	);
+
+	drop(orch);
 	let _ = std::fs::remove_dir_all(&root);
 }

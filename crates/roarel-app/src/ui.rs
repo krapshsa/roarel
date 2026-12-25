@@ -7,16 +7,22 @@ use crate::components::{
 	ButtonVariant, ModalHeader, action_button, modal_shell, option_pill, section_label,
 	segmented_tab, sidebar_nav_item, status_pill,
 };
+use crate::course_view::{self, CoursePageState, CourseRecordingState};
 use crate::theme::{self, StatusTone};
 use crate::update::{self, CheckOutcome, ReleaseInfo, StagedUpdate, UpdateFailure, UpdateProgress};
 use roarel_pipeline::composer::TextInputState;
 use roarel_pipeline::i18n::{self, Strings};
 use roarel_pipeline::pipeline::{
-	CoachOrchestrator, PipelineEvent, RetryDrillOutcome, ReviewDrillOutcome, WordDrillOutcome,
+	CoachOrchestrator, CourseDrillOutcome, PipelineEvent, RetryDrillOutcome, ReviewDrillOutcome,
+	WordDrillOutcome,
 };
 use roarel_pipeline::sidebar::{self, TimeBucket};
 use roarel_domain::articulation::{WordArticulationPlan, lookup_articulation_for_accent};
 use roarel_domain::config::{TargetAccent, TurnModeConfig, UiLocale};
+use roarel_domain::course::{
+	COURSE_LICENSE_NOTICES, CourseDrillItem, CourseUnit, ExpectedContour, course_units_for_accent,
+	next_drill_in_track, track_completion_stats, unit_completion_stats,
+};
 use roarel_domain::curveballs::{CurveballSpec, pick_curveball, should_auto_trigger_curveball};
 use roarel_domain::diff::{DiffOp, diff_words};
 use roarel_domain::drills::{build_backchain_steps, lookup_minimal_pairs_for_arpabet};
@@ -191,6 +197,7 @@ fn progress_percent(downloaded: u64, total: u64) -> u8 {
 enum ActivePage {
 	Setup,
 	Chat,
+	Course,
 	Settings(SettingsCategory),
 }
 
@@ -459,6 +466,7 @@ pub struct SpeakingCoachView {
 	avatar_animator: AvatarAnimator,
 	pronunciation_guide: Option<PronunciationGuideState>,
 	fluency_sprint: FluencySprintState,
+	course: CoursePageState,
 	hvpt_voice_cursor: usize,
 	hvpt_last_pair_key: Option<String>,
 	engines_ready: bool,
@@ -493,6 +501,7 @@ impl SpeakingCoachView {
 		let s = i18n::strings(locale);
 
 		let (turns, cards, due_review_count, materials) = orchestrator.load_initial_snapshot();
+		let course = CoursePageState::new(settings.target_accent, orchestrator.list_course_progress());
 		let past_sessions = orchestrator.list_sessions(50);
 		let all_due_review_count = orchestrator.count_all_due_review_items();
 		let due_reviews = orchestrator.list_due_review_items(6);
@@ -682,6 +691,7 @@ impl SpeakingCoachView {
 			avatar_animator: AvatarAnimator::new(),
 			pronunciation_guide: None,
 			fluency_sprint: FluencySprintState::default(),
+			course,
 			hvpt_voice_cursor: 0,
 			hvpt_last_pair_key: None,
 			engines_ready,
@@ -1013,6 +1023,113 @@ impl SpeakingCoachView {
 		cx.notify();
 	}
 
+	fn open_course_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		self.confirm_delete_session_id = None;
+		if self.active_modal.is_some() {
+			self.cancel_active_review_recording();
+			self.cancel_word_drill_recording();
+			self.cancel_sprint_recording();
+			self.confirm_clear_old_sessions = false;
+			self.confirm_clear_reviews = false;
+			self.return_to_modal = None;
+			self.active_modal = None;
+		}
+		if self.turn_state == TurnState::Listening {
+			self.orchestrator.on_cancel_listening();
+			self.turn_state = self.orchestrator.turn_state();
+		}
+		if self.is_demo_playing {
+			self.stop_demo_playback(cx);
+		}
+		self.course
+			.sync_progress(self.orchestrator.list_course_progress());
+		self.course.confirm_reset = false;
+		self.active_page = ActivePage::Course;
+		window.focus(&self.root_focus, cx);
+		cx.notify();
+	}
+
+	fn cancel_course_recording(&mut self) {
+		if self.course.recording_state == CourseRecordingState::Listening {
+			self.orchestrator.cancel_course_drill_capture();
+			self.course.recording_state = CourseRecordingState::Idle;
+		}
+	}
+
+	fn toggle_course_speech(
+		&mut self,
+		tag: impl Into<SharedString>,
+		text: String,
+		accent: TargetAccent,
+		rate_override: Option<f32>,
+		cx: &mut Context<Self>,
+	) {
+		let tag = tag.into();
+		if self.is_demo_playing && self.active_demo_tag.as_ref() == Some(&tag) {
+			self.stop_demo_playback(cx);
+			return;
+		}
+		if !self.engines_ready || text.trim().is_empty() {
+			return;
+		}
+		self.is_demo_playing = true;
+		self.active_demo_tag = Some(tag);
+		self.audio_owner = AudioPlaybackOwner::TeacherDemo;
+		self.orchestrator
+			.speak_course_text(text, accent, rate_override);
+		self.status_banner = SharedString::from(self.strings().status_listening_native);
+		cx.notify();
+	}
+
+	fn toggle_course_recording(&mut self, cx: &mut Context<Self>) {
+		if !self.engines_ready || self.course.recording_state == CourseRecordingState::Scoring {
+			return;
+		}
+		match self.course.recording_state {
+			CourseRecordingState::Idle => {
+				if self.is_demo_playing {
+					self.stop_demo_playback(cx);
+				}
+				let drill_id = self.course.current_drill().id.to_string();
+				let accent = self.course.accent;
+				self.course.recording_state = CourseRecordingState::Listening;
+				self.orchestrator
+					.start_course_drill_capture(drill_id, accent);
+			}
+			CourseRecordingState::Listening => {
+				self.course.recording_state = CourseRecordingState::Scoring;
+				self.orchestrator.finish_course_drill_capture();
+			}
+			CourseRecordingState::Scoring => return,
+		}
+		cx.notify();
+	}
+
+	fn replay_course_drill_audio(&mut self, cx: &mut Context<Self>) {
+		if self.orchestrator.replay_last_course_drill() {
+			self.is_demo_playing = true;
+			self.active_demo_tag = Some(SharedString::from("course-replay-mine"));
+			self.audio_owner = AudioPlaybackOwner::TeacherDemo;
+			cx.notify();
+		}
+	}
+
+	fn reset_current_course_track(&mut self, cx: &mut Context<Self>) {
+		self.cancel_course_recording();
+		if self.is_demo_playing {
+			self.stop_demo_playback(cx);
+		}
+		let accent = self.course.accent;
+		self.orchestrator.reset_course_progress(accent);
+		self.course
+			.sync_progress(self.orchestrator.list_course_progress());
+		self.course.confirm_reset = false;
+		self.course.last_outcome = None;
+		let units = course_units_for_accent(accent);
+		self.course.select_unit(units[0].id);
+		cx.notify();
+	}
+
 	fn open_settings_page(
 		&mut self,
 		category: Option<SettingsCategory>,
@@ -1020,6 +1137,7 @@ impl SpeakingCoachView {
 		cx: &mut Context<Self>,
 	) {
 		self.confirm_delete_session_id = None;
+		self.cancel_course_recording();
 		if self.active_modal.is_some() {
 			self.cancel_active_review_recording();
 			self.cancel_word_drill_recording();
@@ -1042,6 +1160,7 @@ impl SpeakingCoachView {
 
 	fn open_setup_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
 		self.confirm_delete_session_id = None;
+		self.cancel_course_recording();
 		if self.active_modal.is_some() {
 			self.cancel_active_review_recording();
 			self.cancel_word_drill_recording();
@@ -1061,6 +1180,7 @@ impl SpeakingCoachView {
 	}
 
 	fn return_to_chat_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		self.cancel_course_recording();
 		if self.active_modal.is_some() {
 			self.cancel_active_review_recording();
 			self.cancel_word_drill_recording();
@@ -1868,6 +1988,16 @@ impl SpeakingCoachView {
 						g.latest_outcome = Some(outcome);
 					}
 				}
+				PipelineEvent::CourseDrillListeningChanged(listening) => {
+					if listening {
+						self.course.recording_state = CourseRecordingState::Listening;
+					} else if self.course.recording_state == CourseRecordingState::Listening {
+						self.course.recording_state = CourseRecordingState::Idle;
+					}
+				}
+				PipelineEvent::CourseDrillCompleted(outcome) => {
+					self.course.apply_outcome(*outcome);
+				}
 				PipelineEvent::SprintListeningChanged(listening) => {
 					self.fluency_sprint.is_listening = listening;
 				}
@@ -1927,6 +2057,9 @@ impl SpeakingCoachView {
 							&& g.is_scoring
 						{
 							g.is_scoring = false;
+						}
+						if self.course.recording_state == CourseRecordingState::Scoring {
+							self.course.recording_state = CourseRecordingState::Idle;
 						}
 					}
 					self.status_banner = SharedString::from(msg);
@@ -2300,6 +2433,7 @@ impl SpeakingCoachView {
 		self.confirm_delete_session_id = None;
 		self.confirm_clear_old_sessions = false;
 		self.confirm_clear_reviews = false;
+		self.cancel_course_recording();
 		if modal != ActiveModal::PronunciationGuide {
 			self.return_to_modal = None;
 		}
@@ -2562,6 +2696,31 @@ impl SpeakingCoachView {
 				self.return_to_chat_page(window, cx);
 				return;
 			}
+			if self.active_page == ActivePage::Course {
+				if self.course.recording_state == CourseRecordingState::Listening {
+					self.cancel_course_recording();
+					self.status_banner =
+						SharedString::from(self.strings().status_recording_cancelled);
+					cx.notify();
+					return;
+				}
+				if self.course.show_licenses {
+					self.course.show_licenses = false;
+					cx.notify();
+					return;
+				}
+				if self.course.confirm_reset {
+					self.course.confirm_reset = false;
+					cx.notify();
+					return;
+				}
+				if self.is_demo_playing {
+					self.stop_demo_playback(cx);
+					return;
+				}
+				self.return_to_chat_page(window, cx);
+				return;
+			}
 			if self.turn_state == TurnState::Listening {
 				self.orchestrator.on_cancel_listening();
 				self.turn_state = self.orchestrator.turn_state();
@@ -2608,6 +2767,13 @@ impl SpeakingCoachView {
 		if self.active_modal == Some(ActiveModal::FluencySprint) {
 			if key == "space" && !ev.is_held {
 				self.toggle_sprint_recording(cx);
+			}
+			return;
+		}
+
+		if self.active_page == ActivePage::Course && self.active_modal.is_none() {
+			if key == "space" && !ev.is_held {
+				self.toggle_course_recording(cx);
 			}
 			return;
 		}
@@ -2888,7 +3054,21 @@ impl SpeakingCoachView {
 		window: &mut Window,
 		cx: &mut Context<Self>,
 	) {
-		let accent = self.settings.target_accent;
+		self.open_pronunciation_guide_for_word_with_accent(
+			w,
+			self.settings.target_accent,
+			window,
+			cx,
+		);
+	}
+
+	fn open_pronunciation_guide_for_word_with_accent(
+		&mut self,
+		w: &WordTiming,
+		accent: TargetAccent,
+		window: &mut Window,
+		cx: &mut Context<Self>,
+	) {
 		let mut plan = WordArticulationPlan::from_word_timing_with_accent(w, accent);
 		if plan.steps.is_empty() {
 			let arpabet = self.orchestrator.lookup_word_arpabet(&w.word);
@@ -2972,6 +3152,7 @@ impl SpeakingCoachView {
 		cx: &mut Context<Self>,
 	) {
 		self.confirm_delete_session_id = None;
+		self.cancel_course_recording();
 		if session_id == self.orchestrator.active_session_id() {
 			self.return_to_chat_page(window, cx);
 			return;
@@ -3002,6 +3183,7 @@ impl SpeakingCoachView {
 
 	fn start_new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
 		self.confirm_delete_session_id = None;
+		self.cancel_course_recording();
 		if self.turns.is_empty()
 			&& self.streaming_assistant.is_none()
 			&& self.mission.custom_title.is_none()
@@ -3556,6 +3738,33 @@ impl SpeakingCoachView {
 							.flex()
 							.flex_col()
 							.gap(px(2.0))
+							.child({
+								let (course_passed, course_total) = track_completion_stats(
+									self.course.accent,
+									&self.course.progress,
+								);
+								let course_tone = if course_total > 0 && course_passed == course_total {
+									StatusTone::Good
+								} else if course_passed > 0 {
+									StatusTone::Primary
+								} else {
+									StatusTone::Neutral
+								};
+								sidebar_nav_item(
+									"nav-accent-course",
+									s.nav_accent_course,
+									Some((
+										SharedString::from(format!("{course_passed}/{course_total}")),
+										course_tone,
+									)),
+									None,
+									self.active_page == ActivePage::Course
+										&& self.active_modal.is_none(),
+									cx.listener(|view, _, window, cx| {
+										view.open_course_page(window, cx);
+									}),
+								)
+							})
 							.child(sidebar_nav_item(
 								"nav-due-reviews",
 								s.nav_due_reviews,
@@ -7859,6 +8068,1088 @@ impl SpeakingCoachView {
 		}
 
 		box_el.into_any_element()
+	}
+
+	fn render_course_page(&self, cx: &mut Context<Self>) -> AnyElement {
+		let locale = self.locale();
+		let s = self.strings();
+		let unit = self.course.current_unit();
+		let drill = self.course.current_drill();
+		let accent = self.course.accent;
+		let accent_short = match accent {
+			TargetAccent::GeneralAmerican => s.accent_us_short,
+			TargetAccent::BritishRp => s.accent_uk_short,
+		};
+
+		let course_rail = self.render_course_rail(cx);
+
+		let header_bar = div()
+			.w_full()
+			.px_8()
+			.py_4()
+			.border_b_1()
+			.border_color(theme::border_subtle())
+			.flex()
+			.items_center()
+			.justify_between()
+			.gap_4()
+			.child(
+				div()
+					.flex_1()
+					.min_w(px(0.0))
+					.flex()
+					.flex_col()
+					.gap(px(2.0))
+					.child(
+						div()
+							.flex()
+							.items_center()
+							.gap_2()
+							.child(
+								div()
+									.text_lg()
+									.font_weight(FontWeight::SEMIBOLD)
+									.text_color(theme::text_primary())
+									.child(s.course_title),
+							)
+							.child(status_pill(accent_short, StatusTone::Primary, false)),
+					)
+					.child(
+						div()
+							.text_xs()
+							.text_color(theme::text_muted())
+							.child(s.course_subtitle),
+					),
+			)
+			.child(action_button(
+				"btn-course-close",
+				s.close_esc,
+				ButtonVariant::Ghost,
+				true,
+				cx.listener(|view, _, window, cx| {
+					view.return_to_chat_page(window, cx);
+				}),
+			));
+
+		let mut content = div()
+			.w_full()
+			.max_w(px(860.0))
+			.mx_auto()
+			.flex()
+			.flex_col()
+			.gap_5();
+
+		if self.course.show_licenses {
+			content = content.child(self.render_course_licenses_card(locale, s, cx));
+		}
+
+		content = content
+			.child(self.render_course_unit_header(unit, locale, s, accent_short))
+			.child(self.render_course_drill_selector(unit, drill, locale, s, cx))
+			.child(self.render_course_drill_card(unit, drill, locale, s, cx));
+
+		div()
+			.flex_1()
+			.min_h(px(0.0))
+			.w_full()
+			.overflow_hidden()
+			.bg(theme::bg_canvas())
+			.flex()
+			.flex_row()
+			.child(course_rail)
+			.child(
+				div()
+					.flex_1()
+					.min_w(px(0.0))
+					.h_full()
+					.bg(theme::bg_canvas())
+					.flex()
+					.flex_col()
+					.child(header_bar)
+					.child(
+						div()
+							.id("course-page-scroll")
+							.flex_1()
+							.min_w(px(0.0))
+							.min_h(px(0.0))
+							.overflow_y_scroll()
+							.px_8()
+							.py_6()
+							.child(content),
+					),
+			)
+			.into_any_element()
+	}
+
+	fn render_course_rail(&self, cx: &mut Context<Self>) -> AnyElement {
+		let locale = self.locale();
+		let s = self.strings();
+		let accent = self.course.accent;
+		let units = course_units_for_accent(accent);
+		let (passed, total) = track_completion_stats(accent, &self.course.progress);
+		let progress_frac = if total > 0 {
+			(passed as f32 / total as f32).clamp(0.0, 1.0)
+		} else {
+			0.0
+		};
+		let has_track_progress = self
+			.course
+			.progress
+			.values()
+			.any(|row| row.accent == accent);
+
+		let track_toggle = div()
+			.w_full()
+			.bg(theme::bg_panel())
+			.rounded_lg()
+			.p(px(3.0))
+			.flex()
+			.items_center()
+			.gap(px(2.0))
+			.child(
+				segmented_tab(
+					"course-track-us",
+					s.course_track_us,
+					accent == TargetAccent::GeneralAmerican,
+					cx.listener(|view, _, _, cx| {
+						view.cancel_course_recording();
+						if view.is_demo_playing {
+							view.stop_demo_playback(cx);
+						}
+						view.course.select_accent(TargetAccent::GeneralAmerican);
+						cx.notify();
+					}),
+				)
+				.flex_1()
+				.text_center(),
+			)
+			.child(
+				segmented_tab(
+					"course-track-uk",
+					s.course_track_uk,
+					accent == TargetAccent::BritishRp,
+					cx.listener(|view, _, _, cx| {
+						view.cancel_course_recording();
+						if view.is_demo_playing {
+							view.stop_demo_playback(cx);
+						}
+						view.course.select_accent(TargetAccent::BritishRp);
+						cx.notify();
+					}),
+				)
+				.flex_1()
+				.text_center(),
+			);
+
+		let progress_fill_color = if total > 0 && passed == total {
+			StatusTone::Good.colors().dot
+		} else {
+			theme::primary()
+		};
+
+		let progress_block = div()
+			.w_full()
+			.flex()
+			.flex_col()
+			.gap(px(6.0))
+			.child(
+				div()
+					.w_full()
+					.flex()
+					.items_center()
+					.justify_between()
+					.child(section_label(s.course_progress_label))
+					.child(
+						div()
+							.text_xs()
+							.font_weight(FontWeight::SEMIBOLD)
+							.text_color(theme::text_primary())
+							.child(format!("{passed} / {total}")),
+					),
+			)
+			.child(
+				div()
+					.w_full()
+					.h(px(6.0))
+					.rounded_full()
+					.bg(theme::bg_elevated())
+					.overflow_hidden()
+					.child(
+						div()
+							.h_full()
+							.w(relative(progress_frac))
+							.rounded_full()
+							.bg(progress_fill_color),
+					),
+			);
+
+		let mut units_list = div()
+			.id("course-units-scroll")
+			.flex_1()
+			.min_h(px(0.0))
+			.overflow_y_scroll()
+			.p_3()
+			.flex()
+			.flex_col()
+			.gap(px(6.0))
+			.child(
+				div()
+					.px_2()
+					.pb_1()
+					.child(section_label(s.course_units_label)),
+			);
+
+		for unit in units {
+			let unit_id = unit.id;
+			let active = self.course.selected_unit_id == unit_id;
+			let (u_passed, u_total) = unit_completion_stats(unit, &self.course.progress);
+			let badge_tone = if u_total > 0 && u_passed == u_total {
+				StatusTone::Good
+			} else if u_passed > 0 {
+				StatusTone::Primary
+			} else {
+				StatusTone::Neutral
+			};
+			let badge_colors = badge_tone.colors();
+
+			units_list = units_list.child(
+				div()
+					.id(SharedString::from(format!("course-unit-nav-{unit_id}")))
+					.w_full()
+					.px_3()
+					.py_2()
+					.rounded_lg()
+					.border_1()
+					.cursor_pointer()
+					.flex()
+					.flex_col()
+					.gap(px(3.0))
+					.when(active, |el| {
+						el.bg(theme::bg_elevated())
+							.border_color(theme::primary_container_border())
+					})
+					.when(!active, |el| {
+						el.bg(transparent_black())
+							.border_color(transparent_black())
+							.hover(|st| st.bg(theme::bg_hover()))
+					})
+					.on_click(cx.listener(move |view, _, _, cx| {
+						view.cancel_course_recording();
+						if view.is_demo_playing {
+							view.stop_demo_playback(cx);
+						}
+						view.course.select_unit(unit_id);
+						cx.notify();
+					}))
+					.child(
+						div()
+							.w_full()
+							.flex()
+							.items_center()
+							.justify_between()
+							.gap_2()
+							.child(
+								div()
+									.flex()
+									.items_center()
+									.gap(px(6.0))
+									.child(
+										div()
+											.text_xs()
+											.font_weight(FontWeight::SEMIBOLD)
+											.text_color(if active {
+												theme::primary()
+											} else {
+												theme::text_muted()
+											})
+											.child(format!("U{:02}", unit.unit_number)),
+									)
+									.child(
+										div()
+											.text_xs()
+											.text_color(theme::text_muted())
+											.child(unit.phase.label(locale)),
+									),
+							)
+							.child(
+								div()
+									.px(px(6.0))
+									.py(px(1.0))
+									.rounded_full()
+									.bg(badge_colors.bg)
+									.text_color(badge_colors.fg)
+									.text_xs()
+									.font_weight(FontWeight::MEDIUM)
+									.child(format!("{u_passed}/{u_total}")),
+							),
+					)
+					.child(
+						div()
+							.text_sm()
+							.font_weight(if active {
+								FontWeight::SEMIBOLD
+							} else {
+								FontWeight::MEDIUM
+							})
+							.text_color(if active {
+								theme::text_primary()
+							} else {
+								theme::text_secondary()
+							})
+							.child(unit.title.get(locale)),
+					),
+			);
+		}
+
+		let reset_controls = if self.course.confirm_reset {
+			div()
+				.w_full()
+				.flex()
+				.items_center()
+				.gap_2()
+				.child(
+					action_button(
+						"btn-course-reset-confirm",
+						s.course_reset_confirm_btn,
+						ButtonVariant::Tinted(StatusTone::Bad),
+						true,
+						cx.listener(|view, _, _, cx| {
+							view.reset_current_course_track(cx);
+						}),
+					)
+					.flex_1(),
+				)
+				.child(action_button(
+					"btn-course-reset-cancel",
+					s.cancel_esc,
+					ButtonVariant::Ghost,
+					true,
+					cx.listener(|view, _, _, cx| {
+						view.course.confirm_reset = false;
+						cx.notify();
+					}),
+				))
+				.into_any_element()
+		} else {
+			action_button(
+				"btn-course-reset",
+				s.course_reset_progress_btn,
+				ButtonVariant::Ghost,
+				has_track_progress,
+				cx.listener(|view, _, _, cx| {
+					view.course.confirm_reset = true;
+					cx.notify();
+				}),
+			)
+			.w_full()
+			.into_any_element()
+		};
+
+		div()
+			.w(px(284.0))
+			.flex_shrink_0()
+			.h_full()
+			.bg(theme::bg_rail())
+			.border_r_1()
+			.border_color(theme::border_subtle())
+			.flex()
+			.flex_col()
+			.child(
+				div()
+					.w_full()
+					.p_3()
+					.border_b_1()
+					.border_color(theme::border_subtle())
+					.flex()
+					.flex_col()
+					.gap_3()
+					.child(
+						action_button(
+							"btn-course-back-to-chat",
+							s.course_back_to_chat,
+							ButtonVariant::Subtle,
+							true,
+							cx.listener(|view, _, window, cx| {
+								view.return_to_chat_page(window, cx);
+							}),
+						)
+						.w_full(),
+					)
+					.child(track_toggle)
+					.child(progress_block),
+			)
+			.child(units_list)
+			.child(
+				div()
+					.w_full()
+					.p_3()
+					.border_t_1()
+					.border_color(theme::border_subtle())
+					.flex()
+					.flex_col()
+					.gap_2()
+					.child(
+						action_button(
+							"btn-course-licenses",
+							s.course_licenses_btn,
+							if self.course.show_licenses {
+								ButtonVariant::Tonal
+							} else {
+								ButtonVariant::Subtle
+							},
+							true,
+							cx.listener(|view, _, _, cx| {
+								view.course.show_licenses = !view.course.show_licenses;
+								cx.notify();
+							}),
+						)
+						.w_full(),
+					)
+					.child(reset_controls),
+			)
+			.into_any_element()
+	}
+
+	fn render_course_licenses_card(
+		&self,
+		locale: UiLocale,
+		s: &'static Strings,
+		cx: &mut Context<Self>,
+	) -> AnyElement {
+		let mut items = div().w_full().flex().flex_col().gap_2();
+		for (idx, notice) in COURSE_LICENSE_NOTICES.iter().enumerate() {
+			items = items.child(
+				div()
+					.id(SharedString::from(format!("course-license-{idx}")))
+					.w_full()
+					.p_3()
+					.rounded_lg()
+					.bg(theme::bg_card())
+					.border_1()
+					.border_color(theme::border_subtle())
+					.flex()
+					.flex_col()
+					.gap(px(4.0))
+					.child(
+						div()
+							.w_full()
+							.flex()
+							.flex_wrap()
+							.items_center()
+							.justify_between()
+							.gap_2()
+							.child(
+								div()
+									.text_sm()
+									.font_weight(FontWeight::SEMIBOLD)
+									.text_color(theme::text_primary())
+									.child(notice.title),
+							)
+							.child(status_pill(notice.license, StatusTone::Info, false)),
+					)
+					.child(
+						div()
+							.text_xs()
+							.text_color(theme::text_secondary())
+							.child(notice.authors),
+					)
+					.child(
+						div()
+							.text_xs()
+							.text_color(theme::text_primary())
+							.child(notice.role.get(locale)),
+					)
+					.child(
+						div()
+							.text_xs()
+							.text_color(theme::text_muted())
+							.child(notice.url),
+					),
+			);
+		}
+
+		div()
+			.w_full()
+			.p_5()
+			.rounded_xl()
+			.bg(theme::bg_panel())
+			.border_1()
+			.border_color(theme::primary_container_border())
+			.flex()
+			.flex_col()
+			.gap_3()
+			.child(
+				div()
+					.w_full()
+					.flex()
+					.items_center()
+					.justify_between()
+					.gap_2()
+					.child(
+						div()
+							.text_sm()
+							.font_weight(FontWeight::SEMIBOLD)
+							.text_color(theme::text_primary())
+							.child(s.course_licenses_title),
+					)
+					.child(action_button(
+						"btn-course-licenses-close",
+						s.close_esc,
+						ButtonVariant::Ghost,
+						true,
+						cx.listener(|view, _, _, cx| {
+							view.course.show_licenses = false;
+							cx.notify();
+						}),
+					)),
+			)
+			.child(items)
+			.into_any_element()
+	}
+
+	fn render_course_unit_header(
+		&self,
+		unit: &'static CourseUnit,
+		locale: UiLocale,
+		s: &'static Strings,
+		accent_short: &'static str,
+	) -> AnyElement {
+		let (u_passed, u_total) = unit_completion_stats(unit, &self.course.progress);
+		let completion_tone = if u_total > 0 && u_passed == u_total {
+			StatusTone::Good
+		} else if u_passed > 0 {
+			StatusTone::Primary
+		} else {
+			StatusTone::Neutral
+		};
+
+		div()
+			.w_full()
+			.p_5()
+			.rounded_xl()
+			.bg(theme::bg_panel())
+			.border_1()
+			.border_color(theme::border_subtle())
+			.flex()
+			.flex_col()
+			.gap_3()
+			.child(
+				div()
+					.w_full()
+					.flex()
+					.flex_wrap()
+					.items_center()
+					.gap_2()
+					.child(status_pill(
+						format!("Unit {:02}", unit.unit_number),
+						StatusTone::Primary,
+						false,
+					))
+					.child(status_pill(
+						unit.phase.label(locale),
+						StatusTone::Neutral,
+						false,
+					))
+					.child(status_pill(accent_short, StatusTone::Info, false))
+					.child(status_pill(
+						format!("{u_passed}/{u_total}"),
+						completion_tone,
+						false,
+					)),
+			)
+			.child(
+				div()
+					.flex()
+					.flex_col()
+					.gap(px(4.0))
+					.child(
+						div()
+							.text_lg()
+							.font_weight(FontWeight::SEMIBOLD)
+							.text_color(theme::text_primary())
+							.child(unit.title.get(locale)),
+					)
+					.child(
+						div()
+							.text_sm()
+							.text_color(theme::text_secondary())
+							.child(unit.subtitle.get(locale)),
+					),
+			)
+			.child(
+				div()
+					.text_sm()
+					.text_color(theme::text_primary())
+					.child(unit.lesson_summary.get(locale)),
+			)
+			.child(
+				div()
+					.w_full()
+					.p_3()
+					.rounded_lg()
+					.bg(theme::primary_container())
+					.border_1()
+					.border_color(theme::primary_container_border())
+					.flex()
+					.flex_col()
+					.gap(px(4.0))
+					.child(section_label(s.course_rule_label))
+					.child(
+						div()
+							.text_sm()
+							.font_weight(FontWeight::MEDIUM)
+							.text_color(theme::on_primary_container())
+							.child(unit.key_rule.get(locale)),
+					),
+			)
+			.child(
+				div()
+					.text_xs()
+					.text_color(theme::text_muted())
+					.child(format!("{}: {}", s.course_source_label, unit.source_attribution)),
+			)
+			.into_any_element()
+	}
+
+	fn render_course_drill_selector(
+		&self,
+		unit: &'static CourseUnit,
+		active_drill: &'static CourseDrillItem,
+		locale: UiLocale,
+		s: &'static Strings,
+		cx: &mut Context<Self>,
+	) -> AnyElement {
+		let mut tabs = div().w_full().flex().flex_wrap().items_center().gap_2();
+		for (idx, item) in unit.drills.iter().enumerate() {
+			let item_id = item.id;
+			let passed = self
+				.course
+				.progress
+				.get(item_id)
+				.is_some_and(|p| p.passed);
+			let label = if passed {
+				format!("{}. {} ✓", idx + 1, item.title.get(locale))
+			} else {
+				format!("{}. {}", idx + 1, item.title.get(locale))
+			};
+			tabs = tabs.child(option_pill(
+				SharedString::from(format!("course-drill-tab-{item_id}")),
+				label,
+				active_drill.id == item_id,
+				cx.listener(move |view, _, _, cx| {
+					view.cancel_course_recording();
+					if view.is_demo_playing {
+						view.stop_demo_playback(cx);
+					}
+					view.course.select_drill(item_id);
+					cx.notify();
+				}),
+			));
+		}
+
+		div()
+			.w_full()
+			.flex()
+			.flex_col()
+			.gap_2()
+			.child(section_label(s.course_drills_label))
+			.child(tabs)
+			.into_any_element()
+	}
+
+	fn render_course_drill_card(
+		&self,
+		unit: &'static CourseUnit,
+		drill: &'static CourseDrillItem,
+		locale: UiLocale,
+		s: &'static Strings,
+		cx: &mut Context<Self>,
+	) -> AnyElement {
+		let accent = self.course.accent;
+		let active_outcome = self.course.active_outcome_for_current_drill();
+		let prev_progress = self.course.progress.get(drill.id);
+
+		let mut badges_row = div()
+			.w_full()
+			.flex()
+			.flex_wrap()
+			.items_center()
+			.gap_2()
+			.child(status_pill(
+				drill.kind.label(locale),
+				StatusTone::Neutral,
+				false,
+			));
+
+		match drill.expected_contour {
+			ExpectedContour::Rising => {
+				badges_row = badges_row.child(status_pill(
+					s.course_contour_expected_rising,
+					StatusTone::Info,
+					false,
+				));
+			}
+			ExpectedContour::Falling => {
+				badges_row = badges_row.child(status_pill(
+					s.course_contour_expected_falling,
+					StatusTone::Info,
+					false,
+				));
+			}
+			ExpectedContour::Any => {}
+		}
+
+		if let Some(progress) = prev_progress {
+			let tone = if progress.passed {
+				StatusTone::Good
+			} else {
+				StatusTone::Warn
+			};
+			let label = if progress.passed {
+				format!("{:.0}% ✓", progress.best_score * 100.0)
+			} else {
+				format!("{:.0}%", progress.best_score * 100.0)
+			};
+			badges_row = badges_row.child(status_pill(label, tone, false));
+		}
+
+		let prompt_for_normal = drill.prompt_text.to_string();
+		let prompt_for_slow = drill.prompt_text.to_string();
+		let listen_tag = SharedString::from(format!("course-listen-1x-{}", drill.id));
+		let slow_tag = SharedString::from(format!("course-listen-slow-{}", drill.id));
+		let listen_active = self.is_demo_tag_active(&listen_tag);
+		let slow_active = self.is_demo_tag_active(&slow_tag);
+
+		let (record_label, record_variant, record_enabled) = match self.course.recording_state {
+			CourseRecordingState::Idle => (
+				s.course_record_btn,
+				ButtonVariant::Primary,
+				self.engines_ready,
+			),
+			CourseRecordingState::Listening => (
+				s.course_stop_btn,
+				ButtonVariant::Tinted(StatusTone::Bad),
+				true,
+			),
+			CourseRecordingState::Scoring => {
+				(s.course_scoring_label, ButtonVariant::Subtle, false)
+			}
+		};
+
+		let mut actions_row = div()
+			.w_full()
+			.flex()
+			.flex_wrap()
+			.items_center()
+			.gap_2()
+			.child(action_button(
+				"btn-course-listen-1x",
+				if listen_active {
+					s.stop_short_btn
+				} else {
+					s.course_listen_btn
+				},
+				if listen_active {
+					ButtonVariant::Tinted(StatusTone::Primary)
+				} else {
+					ButtonVariant::Tonal
+				},
+				self.engines_ready,
+				cx.listener(move |view, _, _, cx| {
+					view.toggle_course_speech(
+						listen_tag.clone(),
+						prompt_for_normal.clone(),
+						accent,
+						Some(1.0),
+						cx,
+					);
+				}),
+			))
+			.child(action_button(
+				"btn-course-listen-slow",
+				if slow_active {
+					s.stop_short_btn
+				} else {
+					s.course_slow_btn
+				},
+				if slow_active {
+					ButtonVariant::Tinted(StatusTone::Primary)
+				} else {
+					ButtonVariant::Subtle
+				},
+				self.engines_ready,
+				cx.listener(move |view, _, _, cx| {
+					view.toggle_course_speech(
+						slow_tag.clone(),
+						prompt_for_slow.clone(),
+						accent,
+						Some(0.85),
+						cx,
+					);
+				}),
+			))
+			.child(action_button(
+				"btn-course-record",
+				record_label,
+				record_variant,
+				record_enabled,
+				cx.listener(|view, _, _, cx| {
+					view.toggle_course_recording(cx);
+				}),
+			))
+			.child(action_button(
+				"btn-course-replay-mine",
+				s.course_replay_mine_btn,
+				ButtonVariant::Subtle,
+				active_outcome.is_some(),
+				cx.listener(|view, _, _, cx| {
+					view.replay_course_drill_audio(cx);
+				}),
+			));
+
+		if let Some((next_unit, _)) = next_drill_in_track(accent, drill.id) {
+			let next_label = if next_unit.id == unit.id {
+				s.course_next_drill_btn
+			} else {
+				s.course_next_unit_btn
+			};
+			let next_variant = if prev_progress.is_some_and(|p| p.passed) {
+				ButtonVariant::Tonal
+			} else {
+				ButtonVariant::Ghost
+			};
+			actions_row = actions_row.child(action_button(
+				"btn-course-next-drill",
+				next_label,
+				next_variant,
+				true,
+				cx.listener(|view, _, _, cx| {
+					view.cancel_course_recording();
+					if view.is_demo_playing {
+						view.stop_demo_playback(cx);
+					}
+					if view.course.advance_to_next_drill() {
+						cx.notify();
+					}
+				}),
+			));
+		}
+
+		let mut card = div()
+			.w_full()
+			.p_5()
+			.rounded_xl()
+			.bg(theme::bg_panel())
+			.border_1()
+			.border_color(theme::border_subtle())
+			.flex()
+			.flex_col()
+			.gap_4()
+			.child(badges_row)
+			.child(
+				div()
+					.w_full()
+					.p_3()
+					.rounded_lg()
+					.bg(theme::bg_card())
+					.border_1()
+					.border_color(theme::border_subtle())
+					.flex()
+					.flex_col()
+					.gap(px(4.0))
+					.child(section_label(s.course_notation_label))
+					.child(
+						div()
+							.text_sm()
+							.font_weight(FontWeight::MEDIUM)
+							.text_color(theme::on_primary_container())
+							.child(drill.visual_notation),
+					),
+			)
+			.child(
+				div()
+					.text_xl()
+					.font_weight(FontWeight::SEMIBOLD)
+					.text_color(theme::text_primary())
+					.child(drill.prompt_text),
+			)
+			.child(
+				div()
+					.flex()
+					.flex_col()
+					.gap(px(4.0))
+					.child(section_label(s.course_coaching_label))
+					.child(
+						div()
+							.text_sm()
+							.text_color(theme::text_secondary())
+							.child(drill.coaching_note.get(locale)),
+					),
+			)
+			.child(actions_row);
+
+		if let Some(outcome) = active_outcome {
+			card = card.child(self.render_course_outcome_section(outcome, s, cx));
+		}
+
+		card.into_any_element()
+	}
+
+	fn render_course_outcome_section(
+		&self,
+		outcome: &CourseDrillOutcome,
+		s: &'static Strings,
+		cx: &mut Context<Self>,
+	) -> AnyElement {
+		let score_tone = if outcome.passed {
+			StatusTone::Good
+		} else {
+			StatusTone::Warn
+		};
+
+		let mut summary_row = div()
+			.w_full()
+			.flex()
+			.flex_wrap()
+			.items_center()
+			.gap_2()
+			.child(status_pill(
+				format!("{:.0}%", outcome.overall_score * 100.0),
+				score_tone,
+				true,
+			))
+			.child(status_pill(
+				if outcome.passed {
+					s.course_passed_badge
+				} else {
+					s.course_try_again_badge
+				},
+				score_tone,
+				false,
+			));
+
+		if let Some(matched) = outcome.contour_matched {
+			summary_row = summary_row.child(status_pill(
+				if matched {
+					s.course_contour_matched
+				} else {
+					s.course_contour_mismatch
+				},
+				if matched {
+					StatusTone::Good
+				} else {
+					StatusTone::Warn
+				},
+				false,
+			));
+		}
+
+		let mut section = div()
+			.w_full()
+			.pt_4()
+			.border_t_1()
+			.border_color(theme::border_subtle())
+			.flex()
+			.flex_col()
+			.gap_3()
+			.child(summary_row);
+
+		if !outcome.observed_text.trim().is_empty() {
+			section = section.child(
+				div()
+					.text_xs()
+					.text_color(theme::text_secondary())
+					.child(format!("{}: {}", s.course_observed_label, outcome.observed_text)),
+			);
+		}
+
+		if !outcome.words.is_empty() {
+			let course_accent = outcome.accent;
+			let mut chips = div().w_full().flex().flex_wrap().items_center().gap(px(6.0));
+			for (idx, word) in outcome.words.iter().enumerate() {
+				let word_clone = word.clone();
+				let (pill_bg, pill_fg, hover_border, dot_color) = match word.traffic_light {
+					TrafficLight::Green => {
+						let g = StatusTone::Good.colors();
+						(theme::bg_elevated(), theme::text_secondary(), g.border, g.dot)
+					}
+					TrafficLight::Yellow => {
+						let y = StatusTone::Warn.colors();
+						(y.bg, y.fg, y.border, y.dot)
+					}
+					TrafficLight::Red => {
+						let r = StatusTone::Bad.colors();
+						(r.bg, r.fg, r.border, r.dot)
+					}
+				};
+				chips = chips.child(
+					div()
+						.id(SharedString::from(format!(
+							"course-word-{}-{idx}",
+							outcome.drill_id
+						)))
+						.px_2()
+						.py(px(3.0))
+						.rounded_md()
+						.bg(pill_bg)
+						.border_1()
+						.border_color(transparent_black())
+						.text_color(pill_fg)
+						.hover(move |st| st.border_color(hover_border))
+						.cursor_pointer()
+						.flex()
+						.items_center()
+						.gap(px(5.0))
+						.text_xs()
+						.font_weight(FontWeight::MEDIUM)
+						.on_click(cx.listener(move |view, _, window, cx| {
+							view.return_to_modal = None;
+							view.open_pronunciation_guide_for_word_with_accent(
+								&word_clone,
+								course_accent,
+								window,
+								cx,
+							);
+						}))
+						.child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(dot_color))
+						.child(format!(
+							"{} {:.0}%",
+							word.word,
+							word.pronunciation_score * 100.0
+						)),
+				);
+			}
+
+			section = section.child(
+				div()
+					.w_full()
+					.flex()
+					.flex_col()
+					.gap(px(6.0))
+					.child(
+						div()
+							.text_xs()
+							.text_color(theme::text_muted())
+							.child(s.course_words_hint),
+					)
+					.child(chips),
+			);
+		}
+
+		if let Some(prosody) = outcome.prosody.as_ref()
+			&& prosody
+				.pitch_semitones
+				.iter()
+				.filter(|(_, v)| v.is_some())
+				.count()
+				>= 2
+		{
+			section = section.child(course_view::render_course_pitch_canvas(
+				prosody.pitch_semitones.clone(),
+			));
+		}
+
+		section.into_any_element()
 	}
 
 	fn render_settings_page(
@@ -12515,6 +13806,7 @@ impl Render for SpeakingCoachView {
 	fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
 		let workspace_body = match self.active_page {
 			ActivePage::Setup => self.render_setup_page(cx),
+			ActivePage::Course => self.render_course_page(cx),
 			ActivePage::Settings(category) => self.render_settings_page(category, cx),
 			ActivePage::Chat => {
 				if self.chat_scroll_ctrl.take_should_scroll_to_bottom() {

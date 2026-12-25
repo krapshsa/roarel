@@ -3,6 +3,7 @@
 mod articulation_view;
 mod avatars;
 mod components;
+mod course_view;
 mod theme;
 mod ui;
 mod update;

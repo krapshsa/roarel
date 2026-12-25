@@ -11,6 +11,7 @@ use roarel_domain::fluency_sprint::{
 	SprintRoundResult, parse_sprint_ae_output, sprint_ae_json_schema,
 };
 use roarel_domain::config::{ResolvedConfig, TargetAccent, TurnModeConfig, UiLocale};
+use roarel_domain::course::{CourseDrillProgress, evaluate_course_drill, find_course_drill};
 use roarel_domain::fsrs::{FsrsRating, schedule_review};
 use roarel_domain::interview_rubric::{
 	GeneratedCustomScenario, InterviewDebrief, TechnicalInterviewKind, custom_scenario_json_schema,
@@ -21,10 +22,10 @@ use roarel_domain::leetcode::parse_leetcode_scenario_tag;
 use roarel_domain::material_parser::{parse_warmup_llm_output, warmup_json_schema};
 use roarel_domain::system_design::parse_system_design_scenario_tag;
 use roarel_domain::models::{
-	ABNORMAL_PAUSE_THRESHOLD_MS, AnalysisStatus, CoachDiagnosis, FsrsState, LearnerMemoryItem,
-	LearnerProfile, MaterialCard, MaterialId, MaterialSourceType, Millis, ProsodySummary,
-	ReviewItem, ReviewItemId, ReviewItemKind, STANDARD_SAMPLE_RATE_HZ, SampleRateHz, SessionId,
-	SessionSummary, TurnId, TurnRecord, TurnRole, UserSettings,
+	ABNORMAL_PAUSE_THRESHOLD_MS, AnalysisStatus, CoachDiagnosis, EndingContour, FsrsState,
+	LearnerMemoryItem, LearnerProfile, MaterialCard, MaterialId, MaterialSourceType, Millis,
+	ProsodySummary, ReviewItem, ReviewItemId, ReviewItemKind, STANDARD_SAMPLE_RATE_HZ,
+	SampleRateHz, SessionId, SessionSummary, TurnId, TurnRecord, TurnRole, UserSettings,
 };
 use roarel_domain::prosody::{
 	ShadowingOverlay, build_prosody_summary, build_shadowing_overlay, compute_caf_fluency,
@@ -81,6 +82,23 @@ pub struct WordDrillOutcome {
 }
 
 #[derive(Debug, Clone)]
+pub struct CourseDrillOutcome {
+	pub drill_id: String,
+	pub unit_id: String,
+	pub accent: TargetAccent,
+	pub target_text: String,
+	pub observed_text: String,
+	pub overall_score: f32,
+	pub pronunciation_score: f32,
+	pub contour_matched: Option<bool>,
+	pub ending_contour: Option<EndingContour>,
+	pub passed: bool,
+	pub words: Vec<roarel_domain::models::WordTiming>,
+	pub prosody: Option<ProsodySummary>,
+	pub progress: CourseDrillProgress,
+}
+
+#[derive(Debug, Clone)]
 pub enum PipelineEvent {
 	SetupRequired(Box<BootstrapInventory>),
 	BootstrapProgress(Box<BootstrapProgress>),
@@ -104,6 +122,8 @@ pub enum PipelineEvent {
 	ReviewDrillCompleted(ReviewDrillOutcome),
 	WordDrillListeningChanged(bool),
 	WordDrillCompleted(WordDrillOutcome),
+	CourseDrillListeningChanged(bool),
+	CourseDrillCompleted(Box<CourseDrillOutcome>),
 	SprintListeningChanged(bool),
 	SprintRoundCompleted(Box<SprintRoundResult>),
 	ShadowingOverlayReady {
@@ -159,8 +179,10 @@ struct OrchestratorState {
 	pending_retry: Option<PendingRetryDrill>,
 	active_review_drill: Option<(ReviewItemId, String)>,
 	active_word_drill: Option<String>,
+	active_course_drill: Option<(String, TargetAccent)>,
 	active_sprint_round: Option<ActiveSprintRound>,
 	last_word_drill_pcm: Option<Vec<i16>>,
+	last_course_drill_pcm: Option<Vec<i16>>,
 	mission_target_turns: u8,
 	mission_target_phrases: Vec<String>,
 	scenario_directive: Option<String>,
@@ -292,8 +314,10 @@ impl CoachOrchestrator {
 			pending_retry: None,
 			active_review_drill: None,
 			active_word_drill: None,
+			active_course_drill: None,
 			active_sprint_round: None,
 			last_word_drill_pcm: None,
+			last_course_drill_pcm: None,
 			mission_target_turns,
 			mission_target_phrases: Vec::new(),
 			scenario_directive: None,
@@ -1237,6 +1261,7 @@ impl CoachOrchestrator {
 			let st = self.inner.lock().unwrap();
 			if st.active_review_drill.is_some()
 				|| st.active_word_drill.is_some()
+				|| st.active_course_drill.is_some()
 				|| st.active_sprint_round.is_some()
 			{
 				return;
@@ -1375,7 +1400,7 @@ impl CoachOrchestrator {
 	}
 
 	fn trigger_barge_in_or_cancel(&self) {
-		let (was_ref_running, was_review_drill, was_word_drill, was_sprint) = {
+		let (was_ref_running, was_review_drill, was_word_drill, was_course_drill, was_sprint) = {
 			let mut st = self.inner.lock().unwrap();
 			if let Some(cancel) = st.active_fast_cancel.take() {
 				cancel.cancel();
@@ -1383,11 +1408,12 @@ impl CoachOrchestrator {
 			let ref_running = Self::cancel_reference_in_state(&mut st);
 			let review_drill = st.active_review_drill.take().is_some();
 			let word_drill = st.active_word_drill.take().is_some();
+			let course_drill = st.active_course_drill.take().is_some();
 			let sprint = st.active_sprint_round.take().is_some();
 			st.turn_state = TurnState::Idle;
-			(ref_running, review_drill, word_drill, sprint)
+			(ref_running, review_drill, word_drill, course_drill, sprint)
 		};
-		if was_review_drill || was_word_drill || was_sprint {
+		if was_review_drill || was_word_drill || was_course_drill || was_sprint {
 			let _ = self.audio.stop_capture_i16();
 		}
 		if was_review_drill {
@@ -1399,6 +1425,11 @@ impl CoachOrchestrator {
 			let _ = self
 				.ui_tx
 				.send(PipelineEvent::WordDrillListeningChanged(false));
+		}
+		if was_course_drill {
+			let _ = self
+				.ui_tx
+				.send(PipelineEvent::CourseDrillListeningChanged(false));
 		}
 		if was_sprint {
 			let _ = self
@@ -1480,11 +1511,11 @@ impl CoachOrchestrator {
 	}
 
 	pub fn speak_reference_text(&self, text: String) {
-		self.speak_reference_text_with_voice(text, None, None);
+		self.speak_reference_internal(text, None, None, None);
 	}
 
 	pub fn speak_reference_text_with_rate(&self, text: String, rate_override: Option<f32>) {
-		self.speak_reference_text_with_voice(text, rate_override, None);
+		self.speak_reference_internal(text, rate_override, None, None);
 	}
 
 	pub fn speak_reference_text_with_voice(
@@ -1492,6 +1523,25 @@ impl CoachOrchestrator {
 		text: String,
 		rate_override: Option<f32>,
 		voice_id_override: Option<String>,
+	) {
+		self.speak_reference_internal(text, rate_override, voice_id_override, None);
+	}
+
+	pub fn speak_course_text(
+		&self,
+		text: String,
+		accent: TargetAccent,
+		rate_override: Option<f32>,
+	) {
+		self.speak_reference_internal(text, rate_override, None, Some(accent));
+	}
+
+	fn speak_reference_internal(
+		&self,
+		text: String,
+		rate_override: Option<f32>,
+		voice_id_override: Option<String>,
+		accent_override: Option<TargetAccent>,
 	) {
 		let text = text.trim().to_string();
 		if text.is_empty() {
@@ -1521,6 +1571,12 @@ impl CoachOrchestrator {
 		};
 		if let Some(rate) = rate_override {
 			profile.speech_rate = rate.clamp(0.55, 1.5);
+		}
+		if let Some(accent) = accent_override {
+			if accent != profile.target_accent {
+				profile.voice_id = None;
+			}
+			profile.target_accent = accent;
 		}
 		if let Some(vid) = voice_id_override {
 			profile.voice_id = Some(vid);
@@ -1889,6 +1945,172 @@ impl CoachOrchestrator {
 		} else {
 			false
 		}
+	}
+
+	pub fn start_course_drill_capture(&self, drill_id: String, accent: TargetAccent) {
+		if !self.is_ready() {
+			let _ = self.ui_tx.send(PipelineEvent::StatusMessage(
+				"Still loading offline models, please wait...".into(),
+			));
+			return;
+		}
+		if find_course_drill(&drill_id).is_none() {
+			let _ = self.ui_tx.send(PipelineEvent::StatusMessage(format!(
+				"Unknown course drill: {drill_id}"
+			)));
+			return;
+		}
+		self.stop_reference_playback();
+		self.inner.lock().unwrap().active_course_drill = Some((drill_id, accent));
+		self.audio.start_capture();
+		let _ = self
+			.ui_tx
+			.send(PipelineEvent::CourseDrillListeningChanged(true));
+	}
+
+	pub fn finish_course_drill_capture(&self) {
+		let Some((drill_id, accent)) = self.inner.lock().unwrap().active_course_drill.take() else {
+			return;
+		};
+		let (pcm_i16, duration_ms) = self.audio.stop_capture_i16();
+		let _ = self
+			.ui_tx
+			.send(PipelineEvent::CourseDrillListeningChanged(false));
+		if duration_ms < 200 {
+			let _ = self.ui_tx.send(PipelineEvent::StatusMessage(
+				"Course drill recording too short (<200ms), speak the prompt clearly.".into(),
+			));
+			return;
+		}
+		self.inner.lock().unwrap().last_course_drill_pcm = Some(pcm_i16.clone());
+		let Some(providers) = self.current_providers() else {
+			return;
+		};
+		let store = Arc::clone(&self.store);
+		let ui_tx = self.ui_tx.clone();
+		self.rt.spawn(async move {
+			let Some((unit, drill)) = find_course_drill(&drill_id) else {
+				return;
+			};
+			let sr = SampleRateHz(STANDARD_SAMPLE_RATE_HZ);
+			let observed_text = providers
+				.asr
+				.transcribe(&pcm_i16, sr, AsrMode::Verbatim)
+				.await
+				.map(|r| r.text)
+				.unwrap_or_default();
+			let words = providers
+				.pronunciation
+				.score_words(&pcm_i16, sr, drill.prompt_text, accent)
+				.await
+				.unwrap_or_default();
+			let prosody = match providers.pitch.extract_f0_hz(&pcm_i16, sr).await {
+				Ok(f0_hz) => {
+					let (_, pitch_semitones) = normalize_f0_to_semitones(&f0_hz);
+					let stress_mismatches =
+						detect_lexical_stress_mismatches(&words, &pcm_i16, sr.0, &pitch_semitones);
+					Some(build_prosody_summary(
+						&words,
+						duration_ms,
+						&f0_hz,
+						stress_mismatches,
+					))
+				}
+				Err(_) => None,
+			};
+			let eval = evaluate_course_drill(&words, prosody.as_ref(), drill);
+			let now = now_epoch_ms();
+			let progress = match store.lock().unwrap().upsert_course_drill_progress(
+				drill.id,
+				accent,
+				unit.id,
+				eval.overall_score,
+				eval.passed,
+				now,
+			) {
+				Ok(saved) => saved,
+				Err(err) => {
+					tracing::warn!(
+						error = %err,
+						drill_id = %drill.id,
+						"failed to persist course drill progress"
+					);
+					CourseDrillProgress {
+						drill_id: drill.id.to_string(),
+						accent,
+						unit_id: unit.id.to_string(),
+						best_score: eval.overall_score,
+						attempts: 1,
+						passed: eval.passed,
+						last_practiced_at_ms: now,
+					}
+				}
+			};
+			let _ = ui_tx.send(PipelineEvent::CourseDrillCompleted(Box::new(
+				CourseDrillOutcome {
+					drill_id: drill.id.to_string(),
+					unit_id: unit.id.to_string(),
+					accent,
+					target_text: drill.prompt_text.to_string(),
+					observed_text,
+					overall_score: eval.overall_score,
+					pronunciation_score: eval.pronunciation_score,
+					contour_matched: eval.contour_matched,
+					ending_contour: eval.ending_contour,
+					passed: eval.passed,
+					words,
+					prosody,
+					progress,
+				},
+			)));
+		});
+	}
+
+	pub fn cancel_course_drill_capture(&self) {
+		if self
+			.inner
+			.lock()
+			.unwrap()
+			.active_course_drill
+			.take()
+			.is_some()
+		{
+			let _ = self.audio.stop_capture_i16();
+			let _ = self
+				.ui_tx
+				.send(PipelineEvent::CourseDrillListeningChanged(false));
+		}
+	}
+
+	pub fn replay_last_course_drill(&self) -> bool {
+		let pcm = self.inner.lock().unwrap().last_course_drill_pcm.clone();
+		if let Some(pcm) = pcm {
+			self.stop_reference_playback();
+			self.audio
+				.enqueue_playback_i16(&pcm, STANDARD_SAMPLE_RATE_HZ);
+			let _ = self
+				.ui_tx
+				.send(PipelineEvent::ReferencePlaybackChanged(true));
+			true
+		} else {
+			false
+		}
+	}
+
+	pub fn list_course_progress(&self) -> Vec<CourseDrillProgress> {
+		self.store
+			.lock()
+			.unwrap()
+			.list_course_progress()
+			.unwrap_or_default()
+	}
+
+	pub fn reset_course_progress(&self, accent: TargetAccent) -> usize {
+		self.store
+			.lock()
+			.unwrap()
+			.reset_course_progress_for_accent(accent)
+			.unwrap_or(0)
 	}
 
 	pub fn start_sprint_round_capture(
